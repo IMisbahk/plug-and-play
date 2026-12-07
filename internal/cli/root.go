@@ -74,6 +74,7 @@ func New() *cobra.Command {
 	a.registerInfra(root)
 	a.registerSolve(root)
 	a.registerLifecycle(root)
+	a.registerTune(root)
 	a.registerObserve(root)
 	a.registerInteract(root)
 	a.registerModels(root)

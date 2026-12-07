@@ -278,3 +278,31 @@ func TestMeasureWithBench(t *testing.T) {
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+func TestApplyCandidatePreservesRouterOptions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "presets.ini")
+	initial := "[chat]\nmodel = /models/qwen-IQ4_XS.gguf\nctx-size = 65536\nn-gpu-layers = 42\ntensor-split = 1,2\nmoe-cache-mib = 1\n"
+	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Model: Model{Path: "/models/qwen-IQ4_XS.gguf", Quant: "IQ4_XS", MoE: true}, PresetPath: path, PresetSection: "chat"}
+	candidates, err := Candidates(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ApplyCandidate(cfg, candidates[len(candidates)-1]); err != nil {
+		t.Fatal(err)
+	}
+	result, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"ctx-size = 65536", "n-gpu-layers = 42", "tensor-split = 1,2"} {
+		if !strings.Contains(string(result), value) {
+			t.Fatalf("missing %s in %s", value, result)
+		}
+	}
+	if err := ApplyCandidate(cfg, Candidate{MoECacheMiB: 999999}); err == nil {
+		t.Fatal("accepted candidate outside grid")
+	}
+}

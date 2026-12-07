@@ -220,3 +220,60 @@ func renderINI(doc []iniSection) (string, error) {
 	}
 	return b.String(), nil
 }
+
+// ApplyCandidate writes one validated candidate to the configured preset.
+// Callers can restart the router and measure it before choosing a winner.
+func ApplyCandidate(cfg Config, candidate Candidate) error {
+	norm, err := cfg.normalize()
+	if err != nil {
+		return err
+	}
+	if err := validateServer(norm); err != nil {
+		return err
+	}
+	candidates, err := buildCandidates(norm)
+	if err != nil {
+		return err
+	}
+	for _, c := range candidates {
+		if c.MoECacheMiB == candidate.MoECacheMiB && c.MoECPUShare == candidate.MoECPUShare && c.MTPDraftMax == candidate.MTPDraftMax && c.MTPEnabled == candidate.MTPEnabled {
+			data, err := os.ReadFile(norm.PresetPath)
+			if err != nil {
+				return fmt.Errorf("tune: read presets: %w", err)
+			}
+			if len(data) > 1<<20 {
+				return fmt.Errorf("tune: presets file is too large")
+			}
+			doc, err := parseINI(string(data))
+			if err != nil {
+				return err
+			}
+			var section *iniSection
+			for i := range doc {
+				if doc[i].name == norm.PresetSection {
+					section = &doc[i]
+					break
+				}
+			}
+			if section == nil || section.model != norm.Model.Path {
+				return fmt.Errorf("tune: preset section does not match model path")
+			}
+			options, err := c.tuningOptions(norm.Server)
+			if err != nil {
+				return err
+			}
+			for _, key := range []string{"moe-cache-mib", "moe-cache-cpu-share", "spec-type", "spec-draft-n-max"} {
+				delete(section.options, key)
+				if value, ok := options[key]; ok {
+					section.options[key] = value
+				}
+			}
+			rendered, err := renderINI(doc)
+			if err != nil {
+				return err
+			}
+			return writeAtomic(norm.PresetPath, []byte(rendered), 0600)
+		}
+	}
+	return fmt.Errorf("tune: candidate is outside the validated grid")
+}
