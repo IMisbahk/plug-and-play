@@ -76,7 +76,7 @@ func ProbeWith(ctx context.Context, opts Options) (*Profile, error) {
 
 	sort.Slice(gpus, func(i, j int) bool { return gpus[i].Index < gpus[j].Index })
 	p.GPUs = gpus
-	p.Backend = backendFor(gpus)
+	p.Backend = selectBackend(gpus)
 	for _, g := range gpus {
 		if g.MemoryTotal == 0 && g.Name != "" {
 			p.warnf("device %s has unknown memory size", g.Name)
@@ -88,9 +88,11 @@ func ProbeWith(ctx context.Context, opts Options) (*Profile, error) {
 	return p, nil
 }
 
-// probeLinuxGPUs tries vendor tools in priority order. The first probe that
-// returns devices wins so the same card is not inventoried twice. Context
-// cancellation is fatal; every other failure is a warning and the next probe runs.
+// probeLinuxGPUs collects NVIDIA, AMD, and Vulkan devices. Vendor probes are
+// not short-circuited: a mixed host keeps every vendor that responds. Vulkan
+// devices that safely duplicate a vendor device are removed; the rest stay,
+// with a warning when the match is ambiguous. Context cancellation is fatal;
+// every other failure is a warning and the remaining probes still run.
 func probeLinuxGPUs(ctx context.Context, opts Options, p *Profile) ([]GPU, error) {
 	probes := []struct {
 		name string
@@ -98,8 +100,8 @@ func probeLinuxGPUs(ctx context.Context, opts Options, p *Profile) ([]GPU, error
 	}{
 		{"nvidia", probeNVIDIA},
 		{"amd", probeAMD},
-		{"vulkan", probeVulkan},
 	}
+	var vendor []GPU
 	for _, probe := range probes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -112,11 +114,26 @@ func probeLinuxGPUs(ctx context.Context, opts Options, p *Profile) ([]GPU, error
 			p.warnf("%s GPU probe: %v", probe.name, err)
 			continue
 		}
-		if len(gpus) > 0 {
-			return gpus, nil
-		}
+		vendor = append(vendor, gpus...)
 	}
-	return nil, nil
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var vulkan []GPU
+	gpus, err := probeVulkan(ctx, opts)
+	if err != nil {
+		if ctxErr := contextError(ctx, err); ctxErr != nil {
+			return nil, ctxErr
+		}
+		p.warnf("%s GPU probe: %v", "vulkan", err)
+	} else {
+		vulkan = gpus
+	}
+	merged, notes := mergeGPUInventory(vendor, vulkan)
+	for _, note := range notes {
+		p.warnf("%s", note)
+	}
+	return merged, nil
 }
 
 // contextError reports err when it means the probe context is done.
@@ -131,27 +148,4 @@ func contextError(ctx context.Context, err error) error {
 		return err
 	}
 	return nil
-}
-
-func backendFor(gpus []GPU) Backend {
-	if len(gpus) == 0 {
-		return BackendCPU
-	}
-	priority := map[Backend]int{
-		BackendCUDA:   5,
-		BackendMetal:  4,
-		BackendROCm:   3,
-		BackendVulkan: 2,
-		BackendCPU:    1,
-	}
-	best := gpus[0].Backend
-	for _, g := range gpus[1:] {
-		if priority[g.Backend] > priority[best] {
-			best = g.Backend
-		}
-	}
-	if best == "" {
-		return BackendCPU
-	}
-	return best
 }

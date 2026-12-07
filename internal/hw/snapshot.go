@@ -29,16 +29,26 @@ type SolverHardware struct {
 }
 
 // SolverHardware projects a profile into the solver resource view.
+//
+// Devices are one backend only. CUDA, ROCm, Vulkan, and Metal do not share
+// memory, so a mixed host is not presented as a single tensor-split pool.
+// Profile.Backend selects that pool when it names a present backend; otherwise
+// the largest pool is used. UnifiedMemory is set for the selected devices, and
+// for Apple Silicon when the selected backend is Metal or no GPU was found.
 func (p *Profile) SolverHardware(diskPath string) SolverHardware {
 	if p == nil {
 		return SolverHardware{}
 	}
+	selected := p.capacityGPUs()
+	backend := p.capacityBackend()
 	out := SolverHardware{
-		HostRAMBytes:  p.Memory.Total,
-		CPUCores:      p.CPU.LogicalCores,
-		UnifiedMemory: p.AppleSilicon,
+		HostRAMBytes: p.Memory.Total,
+		CPUCores:     p.CPU.LogicalCores,
 	}
-	for _, g := range p.GPUs {
+	if p.AppleSilicon && (backend == BackendMetal || len(p.GPUs) == 0) {
+		out.UnifiedMemory = true
+	}
+	for _, g := range selected {
 		if g.UnifiedMemory {
 			out.UnifiedMemory = true
 		}
@@ -83,13 +93,21 @@ type DiagnosticGPU struct {
 	Devices []DiagnosticDevice `json:"devices,omitempty"`
 }
 
-// DiagnosticGPU returns the accelerator inventory used by diagnostics.
+// DiagnosticGPU returns every detected device. Vendor is "mixed" when the
+// inventory contains more than one vendor. The list is not a memory pool;
+// VRAMPools and SolverHardware report capacity for one backend.
 func (p *Profile) DiagnosticGPU() DiagnosticGPU {
 	if p == nil || len(p.GPUs) == 0 {
 		return DiagnosticGPU{}
 	}
 	primary, _ := p.PrimaryGPU()
 	out := DiagnosticGPU{Vendor: string(primary.Vendor)}
+	for _, g := range p.GPUs[1:] {
+		if g.Vendor != primary.Vendor {
+			out.Vendor = "mixed"
+			break
+		}
+	}
 	for _, g := range p.GPUs {
 		out.Devices = append(out.Devices, DiagnosticDevice{
 			Name:         g.Name,

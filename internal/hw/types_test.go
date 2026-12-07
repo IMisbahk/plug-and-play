@@ -196,6 +196,10 @@ func TestParseAMDAndVulkan(t *testing.T) {
 	if len(vgpus) != 2 || vgpus[0].Index != 0 || vgpus[0].Backend != BackendVulkan || vgpus[0].Architecture != "ampere" || vgpus[1].Architecture != "rdna3" {
 		t.Fatalf("%#v", vgpus)
 	}
+	byID, err := parseVulkanSummary([]byte("GPU0:\n\tvendorID = 0x1002\n\tdeviceName = gfx1100\n"))
+	if err != nil || len(byID) != 1 || byID[0].Vendor != VendorAMD || byID[0].Backend != BackendVulkan {
+		t.Fatalf("%#v err %v", byID, err)
+	}
 
 	displays := []byte(`{"SPDisplaysDataType":[{"sppci_model":"AMD Radeon Pro 5500M","spdisplays_vram":"4 GB","spdisplays_vendor":"AMD (0x1002)"},{"_name":"Intel Iris","spdisplays_vram_shared":"1536 MB"}]}`)
 	dgpus, err := parseSystemProfilerDisplays(displays)
@@ -207,6 +211,42 @@ func TestParseAMDAndVulkan(t *testing.T) {
 	}
 	if dgpus[1].Vendor != VendorIntel || !dgpus[1].UnifiedMemory {
 		t.Fatalf("igpu %#v", dgpus[1])
+	}
+}
+
+func TestSolverHardwareDoesNotCombineBackends(t *testing.T) {
+	p := &Profile{GPUs: []GPU{
+		{Index: 0, Vendor: VendorNVIDIA, Backend: BackendCUDA, Name: "NVIDIA GeForce RTX 4060", MemoryTotal: 8 * GiB},
+		{Index: 1, Vendor: VendorAMD, Backend: BackendROCm, Name: "Radeon RX 7900 XTX", MemoryTotal: 24 * GiB},
+	}}
+	if p.TotalVRAM() != 24*GiB {
+		t.Fatalf("largest pool %d", p.TotalVRAM())
+	}
+	hw := p.SolverHardware("")
+	if len(hw.Devices) != 1 || hw.Devices[0].Backend != BackendROCm || hw.Devices[0].VRAMBytes != 24*GiB || hw.UnifiedMemory {
+		t.Fatalf("%#v", hw)
+	}
+	pools := p.VRAMPools()
+	if len(pools) != 2 || pools[0].Backend != BackendROCm || pools[0].Bytes != 24*GiB || pools[1].Bytes != 8*GiB {
+		t.Fatalf("%#v", pools)
+	}
+
+	tied := &Profile{GPUs: []GPU{
+		{Index: 0, Vendor: VendorAMD, Backend: BackendROCm, Name: "Radeon", MemoryTotal: 24 * GiB},
+		{Index: 1, Vendor: VendorNVIDIA, Backend: BackendCUDA, Name: "RTX", MemoryTotal: 24 * GiB},
+	}}
+	if tied.TotalVRAM() != 24*GiB || tied.capacityBackend() != BackendCUDA {
+		t.Fatalf("tie total %d backend %s", tied.TotalVRAM(), tied.capacityBackend())
+	}
+	tiedHW := tied.SolverHardware("")
+	if len(tiedHW.Devices) != 1 || tiedHW.Devices[0].Backend != BackendCUDA {
+		t.Fatalf("%#v", tiedHW.Devices)
+	}
+
+	p.Backend = BackendCUDA
+	hw = p.SolverHardware("")
+	if p.TotalVRAM() != 8*GiB || len(hw.Devices) != 1 || hw.Devices[0].Backend != BackendCUDA || hw.Devices[0].VRAMBytes != 8*GiB {
+		t.Fatalf("explicit total %d devices %#v", p.TotalVRAM(), hw.Devices)
 	}
 }
 

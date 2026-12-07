@@ -2,6 +2,7 @@ package hw
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -199,6 +200,129 @@ func TestProbeAMDSysfsAndFallback(t *testing.T) {
 	}
 }
 
+func TestProbeMixedVendorInventory(t *testing.T) {
+	nvidiaRow := "0, NVIDIA GeForce RTX 3090, 24576, 0, 24576, 550.54.15, 8.6"
+	amdJSON := []byte(`{"card0":{"Card series":"Radeon RX 7900 XTX","VRAM Total Memory (B)":"25769803776","VRAM Total Used Memory (B)":"0"}}`)
+	summary := []byte("GPU0:\n\tdeviceName = NVIDIA GeForce RTX 3090\n\tdriverVersion = 550.54.15\nGPU1:\n\tdeviceName = AMD Radeon RX 7900 XTX\n\tdriverVersion = 2.0.0\n")
+	runner := mixedRunner(nvidiaCSV(nvidiaRow), amdJSON, summary, nil)
+	p := mustProbe(t, testOptions("linux", "amd64", runner, linuxHostFS(), nvidiaSMIBin, rocmSMIBin, "vulkaninfo"))
+	if runner.callCount("vulkaninfo") != 1 || runner.callCount(nvidiaSMIBin) != 1 || runner.callCount(rocmSMIBin) != 1 {
+		t.Fatalf("calls nvidia %d amd %d vulkan %d", runner.callCount(nvidiaSMIBin), runner.callCount(rocmSMIBin), runner.callCount("vulkaninfo"))
+	}
+	if p.GPUCount() != 2 || p.Backend != BackendCUDA || p.TotalVRAM() != 24*GiB {
+		t.Fatalf("count %d backend %s total %d gpus %#v", p.GPUCount(), p.Backend, p.TotalVRAM(), p.GPUs)
+	}
+	if p.GPUs[0].Backend != BackendCUDA || p.GPUs[0].Index != 0 || p.GPUs[0].NativeIndex != 0 || p.GPUs[0].deviceNativeIndex() != 0 {
+		t.Fatalf("nvidia %#v", p.GPUs[0])
+	}
+	if p.GPUs[1].Backend != BackendROCm || p.GPUs[1].Index != 1 || p.GPUs[1].NativeIndex != 0 || p.GPUs[1].MemoryTotal != 24*GiB {
+		t.Fatalf("amd %#v", p.GPUs[1])
+	}
+	assertSingleSolverBackend(t, p.SolverHardware(""))
+	hw := p.SolverHardware("/data")
+	if len(hw.Devices) != 1 || hw.Devices[0].Backend != BackendCUDA || hw.Devices[0].VRAMBytes != 24*GiB || hw.UnifiedMemory {
+		t.Fatalf("%#v", hw)
+	}
+	if !warningContains(p, "do not pool memory") || !warningContains(p, "excluded rocm (24576 MiB)") || warningContains(p, "could not be matched safely") {
+		t.Fatalf("warnings %v", p.Warnings)
+	}
+	diag := p.DiagnosticGPU()
+	if diag.Vendor != "mixed" || len(diag.Devices) != 2 {
+		t.Fatalf("%#v", diag)
+	}
+	body, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Profile
+	if err := json.Unmarshal(body, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.GPUs[1].Index != 1 || back.GPUs[1].NativeIndex != 0 || back.GPUs[1].deviceNativeIndex() != 0 {
+		t.Fatalf("round trip %#v", back.GPUs[1])
+	}
+
+	small := mixedRunner(nvidiaCSV("0, NVIDIA GeForce RTX 4060, 8192, 0, 8192, 560.28, 8.9"), amdJSON, summary, nil)
+	larger := mustProbe(t, testOptions("linux", "amd64", small, linuxHostFS(), nvidiaSMIBin, rocmSMIBin, "vulkaninfo"))
+	if larger.Backend != BackendROCm || larger.TotalVRAM() != 24*GiB || larger.GPUCount() != 2 {
+		t.Fatalf("backend %s total %d count %d", larger.Backend, larger.TotalVRAM(), larger.GPUCount())
+	}
+	rocmView := larger.SolverHardware("")
+	assertSingleSolverBackend(t, rocmView)
+	if len(rocmView.Devices) != 1 || rocmView.Devices[0].Backend != BackendROCm {
+		t.Fatalf("%#v", rocmView.Devices)
+	}
+	if !warningContains(larger, "using rocm (24576 MiB)") || !warningContains(larger, "excluded cuda (8192 MiB)") {
+		t.Fatalf("warnings %v", larger.Warnings)
+	}
+
+	intelSummary := []byte("GPU0:\n\tdeviceName = NVIDIA GeForce RTX 3090\nGPU1:\n\tvendorID = 0x8086\n\tdeviceName = Intel Arc A770\n")
+	withIntel := mixedRunner(nvidiaCSV(nvidiaRow), nil, intelSummary, nil)
+	intel := mustProbe(t, testOptions("linux", "amd64", withIntel, linuxHostFS(), nvidiaSMIBin, "vulkaninfo"))
+	if intel.GPUCount() != 2 || intel.Backend != BackendCUDA || intel.TotalVRAM() != 24*GiB {
+		t.Fatalf("count %d backend %s total %d %#v", intel.GPUCount(), intel.Backend, intel.TotalVRAM(), intel.GPUs)
+	}
+	if intel.GPUs[1].Vendor != VendorIntel || intel.GPUs[1].Backend != BackendVulkan || intel.GPUs[1].Name != "Intel Arc A770" {
+		t.Fatalf("%#v", intel.GPUs)
+	}
+	assertSingleSolverBackend(t, intel.SolverHardware(""))
+	if !warningContains(intel, "excluded vulkan (0 MiB)") {
+		t.Fatalf("warnings %v", intel.Warnings)
+	}
+
+	unsafeSummary := []byte("GPU0:\n\tdeviceName = NVIDIA Graphics Device\nGPU1:\n\tdeviceName = NVIDIA GeForce RTX 4090\n")
+	unsafeRunner := mixedRunner(nvidiaCSV(nvidiaRow), nil, unsafeSummary, nil)
+	unsafe := mustProbe(t, testOptions("linux", "amd64", unsafeRunner, linuxHostFS(), nvidiaSMIBin, "vulkaninfo"))
+	if unsafe.GPUCount() != 3 || unsafe.TotalVRAM() != 24*GiB || unsafe.Backend != BackendCUDA {
+		t.Fatalf("count %d total %d backend %s %#v", unsafe.GPUCount(), unsafe.TotalVRAM(), unsafe.Backend, unsafe.GPUs)
+	}
+	if !warningContains(unsafe, "could not be matched safely") || !warningContains(unsafe, "excluded from pooled capacity") {
+		t.Fatalf("warnings %v", unsafe.Warnings)
+	}
+	view := unsafe.SolverHardware("")
+	assertSingleSolverBackend(t, view)
+	if len(view.Devices) != 1 || view.Devices[0].Backend != BackendCUDA || view.Devices[0].VRAMBytes != 24*GiB {
+		t.Fatalf("%#v", view.Devices)
+	}
+
+	failedNVIDIA := mixedRunner(nil, amdJSON, summary, errors.New("nvidia-smi unavailable"))
+	partial := mustProbe(t, testOptions("linux", "amd64", failedNVIDIA, linuxHostFS(), nvidiaSMIBin, rocmSMIBin, "vulkaninfo"))
+	if partial.GPUCount() != 2 || partial.Backend != BackendROCm || partial.TotalVRAM() != 24*GiB {
+		t.Fatalf("count %d backend %s total %d %#v warnings %v", partial.GPUCount(), partial.Backend, partial.TotalVRAM(), partial.GPUs, partial.Warnings)
+	}
+	var sawVulkanNVIDIA bool
+	for _, g := range partial.GPUs {
+		if g.Vendor == VendorNVIDIA && g.Backend == BackendVulkan {
+			sawVulkanNVIDIA = true
+		}
+		if g.Vendor == VendorAMD && g.Backend == BackendVulkan {
+			t.Fatalf("amd vulkan duplicate %#v", partial.GPUs)
+		}
+	}
+	if !sawVulkanNVIDIA {
+		t.Fatalf("missing vulkan nvidia %#v", partial.GPUs)
+	}
+	partialView := partial.SolverHardware("")
+	assertSingleSolverBackend(t, partialView)
+	if len(partialView.Devices) != 1 || partialView.Devices[0].Backend != BackendROCm {
+		t.Fatalf("%#v", partialView.Devices)
+	}
+}
+
+func TestMergeDropsEqualCountAlias(t *testing.T) {
+	vendor := []GPU{{Index: 0, Vendor: VendorNVIDIA, Backend: BackendCUDA, Name: "NVIDIA Graphics Device", MemoryTotal: 8 * GiB}}
+	vulkan := []GPU{{Index: 3, Vendor: VendorNVIDIA, Backend: BackendVulkan, Name: "NVIDIA GeForce RTX 3090"}}
+	gpus, warnings := mergeGPUInventory(vendor, vulkan)
+	if len(gpus) != 1 || gpus[0].Backend != BackendCUDA || gpus[0].MemoryTotal != 8*GiB || gpus[0].Index != 0 {
+		t.Fatalf("%#v warnings %v", gpus, warnings)
+	}
+	for _, warning := range warnings {
+		if strings.Contains(warning, "could not be matched safely") {
+			t.Fatal(warnings)
+		}
+	}
+}
+
 func TestProbeVulkanWhenVendorMemoryMissing(t *testing.T) {
 	fsys := linuxHostFS()
 	fsys.files["/sys/class/drm/card0/device/vendor"] = []byte("0x1002\n")
@@ -347,6 +471,37 @@ func mustProbe(t *testing.T, opts Options) *Profile {
 		t.Fatalf("probe: %v", err)
 	}
 	return p
+}
+
+func mixedRunner(nvidia, amd, vulkan []byte, nvidiaErr error) *fakeRunner {
+	return &fakeRunner{fn: func(name string, args []string) ([]byte, error) {
+		switch name {
+		case nvidiaSMIBin:
+			if nvidiaErr != nil {
+				return nil, nvidiaErr
+			}
+			return nvidia, nil
+		case rocmSMIBin:
+			return amd, nil
+		case "vulkaninfo":
+			return vulkan, nil
+		default:
+			return nil, fmt.Errorf("unexpected %s", name)
+		}
+	}}
+}
+
+func assertSingleSolverBackend(t *testing.T, hw SolverHardware) {
+	t.Helper()
+	if len(hw.Devices) == 0 {
+		return
+	}
+	backend := hw.Devices[0].Backend
+	for _, device := range hw.Devices[1:] {
+		if device.Backend != backend {
+			t.Fatalf("solver combined backends %#v", hw.Devices)
+		}
+	}
 }
 
 func nvidiaOptions(query []byte) Options {

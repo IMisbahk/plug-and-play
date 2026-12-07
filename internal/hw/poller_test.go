@@ -176,6 +176,52 @@ func TestLinuxCPUDeltaAndNvidiaSample(t *testing.T) {
 	}
 }
 
+func TestMixedVendorSamplesStayOnDevice(t *testing.T) {
+	nvidiaQuery := nvidiaCSV("0, NVIDIA GeForce RTX 3090, 8192, 0, 8192, 550.54.15, 8.6")
+	amdQuery := []byte(`{"card0":{"Card series":"Radeon RX 7900 XTX","VRAM Total Memory (B)":"25769803776","VRAM Total Used Memory (B)":"0"}}`)
+	summary := []byte("GPU0:\n\tdeviceName = NVIDIA GeForce RTX 3090\nGPU1:\n\tdeviceName = AMD Radeon RX 7900 XTX\n")
+	runner := &fakeRunner{fn: func(name string, args []string) ([]byte, error) {
+		joined := strings.Join(args, " ")
+		switch name {
+		case nvidiaSMIBin:
+			if strings.Contains(joined, "utilization.gpu") {
+				return nvidiaCSV("0, 11, 10, 100, 8192, 60, 200, 30"), nil
+			}
+			return nvidiaQuery, nil
+		case rocmSMIBin:
+			if strings.Contains(joined, "showuse") {
+				return []byte(`{"card0":{"GPU use (%)":"70","Temperature (Sensor edge) (C)":"80"}}`), nil
+			}
+			return amdQuery, nil
+		case "vulkaninfo":
+			return summary, nil
+		default:
+			return nil, fmt.Errorf("unexpected %s", name)
+		}
+	}}
+	opts := testOptions("linux", "amd64", runner, linuxHostFS(), nvidiaSMIBin, rocmSMIBin, "vulkaninfo")
+	profile := mustProbe(t, opts)
+	if profile.Backend != BackendROCm || profile.GPUs[0].Vendor != VendorNVIDIA || profile.GPUs[1].Vendor != VendorAMD {
+		t.Fatalf("backend %s gpus %#v", profile.Backend, profile.GPUs)
+	}
+	sample, err := NewSampler(profile, opts).Sample(context.Background(), profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nvidia, ok := sample.GPU(profile.GPUs[0].Index)
+	if !ok || nvidia.UtilizationPercent != 11 || nvidia.MemoryTotal != 8*GiB {
+		t.Fatalf("nvidia %#v", nvidia)
+	}
+	amd, ok := sample.GPU(profile.GPUs[1].Index)
+	if !ok || amd.UtilizationPercent != 70 || amd.TemperatureC != 80 || amd.MemoryTotal != 24*GiB {
+		t.Fatalf("amd %#v", amd)
+	}
+	view := sample.CockpitHardware(profile, profile.Disks[0])
+	if len(view.GPUs) != 2 || view.GPUs[0].Name != "NVIDIA GeForce RTX 3090" || view.GPUs[1].Name != "Radeon RX 7900 XTX" {
+		t.Fatalf("%#v", view.GPUs)
+	}
+}
+
 func TestAMDBackfillAndAppleLiveMemory(t *testing.T) {
 	profile := &Profile{
 		CPU:    CPU{LogicalCores: 8},

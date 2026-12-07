@@ -37,37 +37,47 @@ func NewSampler(profile *Profile, opts Options) Sampler {
 	}
 	host := &hostSampler{opts: opts, cores: cores}
 	s := &compositeSampler{profile: profile, host: host, now: opts.Now}
-	switch gpuSamplerVendor(profile) {
-	case VendorNVIDIA:
-		s.gpu = &nvidiaSampler{runner: opts.Runner}
-	case VendorAMD:
-		s.gpu = &rocmSampler{runner: opts.Runner}
+	if profileHas(profile, VendorNVIDIA, BackendCUDA) {
+		s.vendors = append(s.vendors, vendorSampler{
+			vendor: VendorNVIDIA, backend: BackendCUDA, sampler: &nvidiaSampler{runner: opts.Runner},
+		})
+	}
+	if profileHas(profile, VendorAMD, BackendROCm) {
+		s.vendors = append(s.vendors, vendorSampler{
+			vendor: VendorAMD, backend: BackendROCm, sampler: &rocmSampler{runner: opts.Runner},
+		})
 	}
 	return s
 }
 
-func gpuSamplerVendor(profile *Profile) Vendor {
+func profileHas(profile *Profile, vendor Vendor, backend Backend) bool {
 	if profile == nil {
-		return ""
+		return false
 	}
-	var amd Vendor
 	for _, g := range profile.GPUs {
-		switch g.Vendor {
-		case VendorNVIDIA:
-			return VendorNVIDIA
-		case VendorAMD:
-			if amd == "" {
-				amd = VendorAMD
-			}
+		if g.Vendor == vendor && g.Backend == backend {
+			return true
 		}
 	}
-	return amd
+	return false
+}
+
+type vendorSampler struct {
+	vendor  Vendor
+	backend Backend
+	sampler Sampler
+}
+
+type vendorSample struct {
+	vendor  Vendor
+	backend Backend
+	gpus    []GPUMetrics
 }
 
 type compositeSampler struct {
 	profile *Profile
 	host    Sampler
-	gpu     Sampler
+	vendors []vendorSampler
 	now     func() time.Time
 }
 
@@ -85,32 +95,38 @@ func (s *compositeSampler) Sample(ctx context.Context, profile *Profile) (Metric
 	}
 
 	var gpuErr error
-	if s.gpu != nil {
-		gm, err := s.gpu.Sample(ctx, profile)
-		gpuErr = err
-		if len(gm.GPUs) > 0 {
-			m.GPUs = gm.GPUs
+	samples := make([]vendorSample, 0, len(s.vendors))
+	for _, vs := range s.vendors {
+		gm, err := vs.sampler.Sample(ctx, profile)
+		gpuErr = errors.Join(gpuErr, err)
+		if len(gm.GPUs) == 0 {
+			continue
 		}
+		samples = append(samples, vendorSample{vendor: vs.vendor, backend: vs.backend, gpus: gm.GPUs})
 	}
 	if profile != nil {
-		m.GPUs = mergeGPUMetrics(m, profile)
+		m.GPUs = mergeVendorMetrics(m, profile, samples)
 	}
 	return m, errors.Join(hostErr, gpuErr)
 }
 
-func mergeGPUMetrics(m Metrics, profile *Profile) []GPUMetrics {
-	byIndex := make(map[int]GPU, len(profile.GPUs))
-	for _, g := range profile.GPUs {
-		byIndex[g.Index] = g
-	}
-	seen := make(map[int]bool, len(m.GPUs))
-	for i := range m.GPUs {
-		seen[m.GPUs[i].Index] = true
-		g, ok := byIndex[m.GPUs[i].Index]
-		if !ok {
-			continue
+// mergeVendorMetrics joins each vendor sample to the device with that native
+// index. Inventory indexes are unique, so a CUDA sample of index 0 cannot be
+// attached to an AMD device that was renumbered to index 0.
+func mergeVendorMetrics(m Metrics, profile *Profile, samples []vendorSample) []GPUMetrics {
+	seen := make(map[int]bool)
+	var out []GPUMetrics
+	for _, sample := range samples {
+		for _, metric := range sample.gpus {
+			g, ok := matchSampledGPU(profile.GPUs, sample.vendor, sample.backend, metric.Index)
+			if !ok || seen[g.Index] {
+				continue
+			}
+			seen[g.Index] = true
+			metric.Index = g.Index
+			fillGPUMetric(&metric, g, m)
+			out = append(out, metric)
 		}
-		fillGPUMetric(&m.GPUs[i], g, m)
 	}
 	for _, g := range profile.GPUs {
 		if seen[g.Index] {
@@ -118,10 +134,26 @@ func mergeGPUMetrics(m Metrics, profile *Profile) []GPUMetrics {
 		}
 		entry := GPUMetrics{Index: g.Index, MemoryTotal: g.MemoryTotal, MemoryUsed: g.MemoryUsed}
 		fillGPUMetric(&entry, g, m)
-		m.GPUs = append(m.GPUs, entry)
+		out = append(out, entry)
 	}
-	sort.Slice(m.GPUs, func(i, j int) bool { return m.GPUs[i].Index < m.GPUs[j].Index })
-	return m.GPUs
+	sort.Slice(out, func(i, j int) bool { return out[i].Index < out[j].Index })
+	return out
+}
+
+func matchSampledGPU(gpus []GPU, vendor Vendor, backend Backend, sampleIndex int) (GPU, bool) {
+	var found GPU
+	matches := 0
+	for _, g := range gpus {
+		if g.Vendor != vendor || g.Backend != backend || g.deviceNativeIndex() != sampleIndex {
+			continue
+		}
+		found = g
+		matches++
+	}
+	if matches != 1 {
+		return GPU{}, false
+	}
+	return found, true
 }
 
 func fillGPUMetric(entry *GPUMetrics, g GPU, m Metrics) {

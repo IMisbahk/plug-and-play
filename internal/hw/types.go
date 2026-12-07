@@ -3,9 +3,19 @@
 // The package is pure Go and never requires CGO. Vendor tools are used only for
 // optional GPU discovery and telemetry; every external dependency is injectable
 // through Options so probes and tests remain deterministic.
+//
+// On Linux the NVIDIA, AMD, and Vulkan probes all run. A Vulkan device is
+// dropped only when it safely matches a vendor device: same vendor, and either
+// the same normalized name with no extra Vulkan copies or an equal count of
+// leftover devices. nvidia-smi, rocm-smi, and vulkaninfo do not share a PCI or
+// UUID key, so a conflicting count is not treated as one card. Those Vulkan
+// devices stay in the inventory with a warning. CUDA, ROCm, Vulkan, and Metal
+// do not share memory. TotalVRAM and SolverHardware report a single backend
+// pool and never add the others together.
 package hw
 
 import (
+	"encoding/json"
 	"sort"
 	"time"
 )
@@ -40,8 +50,14 @@ const (
 )
 
 // GPU describes one compute device.
+//
+// Index is unique within a profile. Vendor tools number each backend from
+// zero, so a mixed-vendor inventory renumbers colliding indexes. NativeIndex
+// is the nvidia-smi or rocm-smi index used to join live samples. When it was
+// never set, sampling uses Index.
 type GPU struct {
 	Index             int     `json:"index"`
+	NativeIndex       int     `json:"native_index"`
 	Vendor            Vendor  `json:"vendor"`
 	Backend           Backend `json:"backend"`
 	Name              string  `json:"name"`
@@ -53,6 +69,35 @@ type GPU struct {
 	MemoryUsed        uint64  `json:"memory_used_bytes"`
 	UnifiedMemory     bool    `json:"unified_memory,omitempty"`
 	Integrated        bool    `json:"integrated,omitempty"`
+	nativeIndexSet    bool
+}
+
+// UnmarshalJSON restores NativeIndex as an explicit vendor-tool index when the
+// payload contains it, including zero. A missing field leaves sampling matched
+// on Index, which is what hand-built profiles use.
+func (g *GPU) UnmarshalJSON(data []byte) error {
+	type gpuJSON GPU
+	var decoded gpuJSON
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return err
+	}
+	*g = GPU(decoded)
+	if _, ok := keys["native_index"]; ok {
+		g.nativeIndexSet = true
+	}
+	return nil
+}
+
+// deviceNativeIndex is the vendor-tool index for this device.
+func (g GPU) deviceNativeIndex() int {
+	if g.nativeIndexSet {
+		return g.NativeIndex
+	}
+	return g.Index
 }
 
 // VRAMGiB reports the device memory in gibibytes.
@@ -178,17 +223,82 @@ func (p *Profile) GPUCount() int {
 	return len(p.GPUs)
 }
 
-// TotalVRAM sums device memory across all GPUs. On Apple Silicon the unified
-// system memory is reported as device memory, so the value is the unified pool.
+// VRAMPool is the memory one llama.cpp backend can address together.
+// Bytes from different pools cannot be tensor-split or otherwise combined.
+type VRAMPool struct {
+	Backend Backend `json:"backend"`
+	Bytes   uint64  `json:"bytes"`
+	Devices int     `json:"devices"`
+}
+
+// VRAMPools groups device memory by backend. The selected pool is the one
+// TotalVRAM and SolverHardware report.
+func (p *Profile) VRAMPools() []VRAMPool {
+	if p == nil || len(p.GPUs) == 0 {
+		return nil
+	}
+	pools := vramPools(p.GPUs)
+	sort.Slice(pools, func(i, j int) bool {
+		if pools[i].Bytes != pools[j].Bytes {
+			return pools[i].Bytes > pools[j].Bytes
+		}
+		return backendPriority(pools[i].Backend) > backendPriority(pools[j].Backend)
+	})
+	return pools
+}
+
+// TotalVRAM reports memory for the selected backend pool. Devices on that
+// backend are summed, including a single Apple Silicon unified pool. CUDA,
+// ROCm, Vulkan, and Metal are not added together. Profile.Backend selects the
+// pool when it names a present backend; otherwise the largest pool is used
+// and equal sizes prefer CUDA, then Metal, ROCm, then Vulkan.
 func (p *Profile) TotalVRAM() uint64 {
 	var total uint64
-	if p == nil {
-		return 0
-	}
-	for _, g := range p.GPUs {
+	for _, g := range p.capacityGPUs() {
 		total += g.MemoryTotal
 	}
 	return total
+}
+
+// capacityBackend is the only backend whose memory may be pooled.
+func (p *Profile) capacityBackend() Backend {
+	if p == nil || len(p.GPUs) == 0 {
+		return BackendCPU
+	}
+	if p.Backend != "" && p.Backend != BackendCPU && p.hasBackend(p.Backend) {
+		return p.Backend
+	}
+	return selectBackend(p.GPUs)
+}
+
+// capacityGPUs returns devices that share the selected backend.
+func (p *Profile) capacityGPUs() []GPU {
+	if p == nil {
+		return nil
+	}
+	backend := p.capacityBackend()
+	if backend == "" || backend == BackendCPU {
+		return nil
+	}
+	var out []GPU
+	for _, g := range p.GPUs {
+		if g.Backend == backend {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+func (p *Profile) hasBackend(backend Backend) bool {
+	if p == nil {
+		return false
+	}
+	for _, g := range p.GPUs {
+		if g.Backend == backend {
+			return true
+		}
+	}
+	return false
 }
 
 // DiskFor returns the probed filesystem containing path, preferring the longest
