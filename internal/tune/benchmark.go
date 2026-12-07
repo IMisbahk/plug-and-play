@@ -4,8 +4,9 @@
 // The sweep does not import the solver or deploy packages. Callers inject a
 // Measure function (MeasureWithBench adapts internal/bench) and restart
 // llama-server themselves between candidates. MTP is forced off for PCIe
-// offload. Quantizations below IQ4_XS are refused. Removed llama.cpp flags
-// and secret values are never written.
+// offload. A verified quantization is required, and the IQ4_XS floor is
+// catalog.Quant.MeetsFloor. Removed llama.cpp flags and secret values are
+// never written.
 package tune
 
 import (
@@ -171,9 +172,6 @@ func Sweep(ctx context.Context, cfg Config) (Report, error) {
 	if err != nil {
 		return Report{BestIndex: -1}, err
 	}
-	if err := CheckQuant(norm.Model.Quant, norm.Model.Path); err != nil {
-		return Report{BestIndex: -1}, err
-	}
 	if err := validateServer(norm); err != nil {
 		return Report{BestIndex: -1}, err
 	}
@@ -313,6 +311,9 @@ func (cfg Config) normalize() (Config, error) {
 		cfg.Grid.MTPDraftN = []int{0, 2, 3}
 	}
 	cfg.Server.BaseOptions = copyMap(cfg.Server.BaseOptions)
+	if err := CheckQuant(cfg.Model.Quant, cfg.Model.Path); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
 }
 

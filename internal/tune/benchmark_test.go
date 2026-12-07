@@ -70,12 +70,33 @@ func TestCandidatesDefaultGridAndOffload(t *testing.T) {
 
 func TestSweepRejectsFloorAndSelectsWinner(t *testing.T) {
 	var calls int
+	measure := func(context.Context, Candidate) (Observation, error) {
+		calls++
+		return Observation{}, nil
+	}
 	_, err := Sweep(context.Background(), Config{
-		Model:   Model{Path: "/models/qwen-Q4_K_M.gguf", MoE: true, MTP: true},
-		Measure: func(context.Context, Candidate) (Observation, error) { calls++; return Observation{}, nil },
+		Model:   Model{Path: "/models/qwen-Q4_K.gguf", MoE: true, MTP: true},
+		Measure: measure,
 	})
 	if err == nil || !strings.Contains(err.Error(), "IQ4_XS") || calls != 0 {
-		t.Fatalf("err=%v calls=%d", err, calls)
+		t.Fatalf("below floor err=%v calls=%d", err, calls)
+	}
+	_, err = Sweep(context.Background(), Config{
+		Model:   Model{Path: "/models/plain.gguf", MoE: true, MTP: true},
+		Measure: measure,
+	})
+	if err == nil || !strings.Contains(err.Error(), "unverified") || calls != 0 {
+		t.Fatalf("unverified err=%v calls=%d", err, calls)
+	}
+	report, err := Sweep(context.Background(), Config{
+		Model: Model{Path: "/models/qwen-Q4_K_M.gguf", Quant: "Q4_K_M"},
+		Measure: func(context.Context, Candidate) (Observation, error) {
+			calls++
+			return Observation{TokensPerSec: 1, Requests: 1}, nil
+		},
+	})
+	if err != nil || calls != 1 || len(report.Results) != 1 || !report.Results[0].OK {
+		t.Fatalf("Q4_K_M sweep err=%v calls=%d report=%+v", err, calls, report)
 	}
 
 	dir := t.TempDir()
@@ -102,7 +123,7 @@ func TestSweepRejectsFloorAndSelectsWinner(t *testing.T) {
 			return Observation{TokensPerSec: tps, Requests: 2, Errors: 0, P95MS: 8, TTFTMS: 3}, nil
 		},
 	}
-	report, err := Sweep(context.Background(), cfg)
+	report, err = Sweep(context.Background(), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +208,7 @@ func TestSweepSecretsPanicCancelAndCap(t *testing.T) {
 	}
 
 	_, err = Sweep(context.Background(), Config{
-		Model:   Model{Path: "/m.gguf"},
+		Model:   Model{Path: "/m.gguf", Quant: "IQ4_XS"},
 		Measure: okMeasure(1),
 		Server:  ServerOptions{BaseOptions: map[string]string{"no-mmap": "true"}},
 	})
@@ -195,7 +216,7 @@ func TestSweepSecretsPanicCancelAndCap(t *testing.T) {
 		t.Fatalf("removed flag err = %v", err)
 	}
 	_, err = Sweep(context.Background(), Config{
-		Model:   Model{Path: "/m.gguf"},
+		Model:   Model{Path: "/m.gguf", Quant: "IQ4_XS"},
 		Measure: okMeasure(1),
 		Server:  ServerOptions{BaseOptions: map[string]string{"api-key": secret}},
 	})
@@ -204,7 +225,7 @@ func TestSweepSecretsPanicCancelAndCap(t *testing.T) {
 	}
 
 	panicked, err := Sweep(context.Background(), Config{
-		Model: Model{Path: "/m.gguf"},
+		Model: Model{Path: "/m.gguf", Quant: "IQ4_XS"},
 		Measure: func(context.Context, Candidate) (Observation, error) {
 			panic("explode " + secret)
 		},
@@ -218,7 +239,7 @@ func TestSweepSecretsPanicCancelAndCap(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err = Sweep(ctx, Config{Model: Model{Path: "/m.gguf"}, Measure: okMeasure(1)})
+	_, err = Sweep(ctx, Config{Model: Model{Path: "/m.gguf", Quant: "IQ4_XS"}, Measure: okMeasure(1)})
 	if err == nil || !strings.Contains(err.Error(), "canceled") {
 		t.Fatalf("cancel err = %v", err)
 	}
@@ -228,35 +249,11 @@ func TestSweepSecretsPanicCancelAndCap(t *testing.T) {
 		caches = append(caches, i*100)
 	}
 	_, err = Candidates(Config{
-		Model: Model{MoE: true, MTP: true, Path: "/m.gguf"},
+		Model: Model{MoE: true, MTP: true, Path: "/m.gguf", Quant: "IQ4_XS"},
 		Grid:  Grid{MoECacheMiB: caches, MoECPUShare: []float64{0, 0.5}, MTPDraftN: []int{0, 2, 3}},
 	})
 	if err == nil || !strings.Contains(err.Error(), "cap") {
 		t.Fatalf("cap err = %v", err)
-	}
-}
-
-func TestCheckQuant(t *testing.T) {
-	if err := CheckQuant("", "/models/Qwen-IQ4_XS.gguf"); err != nil {
-		t.Fatal(err)
-	}
-	if err := CheckQuant("Q8_0", "/models/plain.gguf"); err != nil {
-		t.Fatal(err)
-	}
-	if err := CheckQuant("Q4_K_M", ""); err == nil {
-		t.Fatal("expected floor error")
-	}
-	if err := CheckQuant("IQ4_XS", "/models/Qwen-Q8_0.gguf"); err == nil {
-		t.Fatal("expected mismatch")
-	}
-	if err := CheckQuant("", "/models/Qwen-Q8_0-Q4_K_M.gguf"); err == nil {
-		t.Fatal("expected conflict")
-	}
-	if err := CheckQuant("BF16", ""); err != nil {
-		t.Fatal(err)
-	}
-	if err := CheckQuant("nope", ""); err == nil {
-		t.Fatal("expected unknown quant")
 	}
 }
 
