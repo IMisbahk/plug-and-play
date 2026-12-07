@@ -13,7 +13,7 @@
 // Disk pre-flight counts allocated blocks, so a sparse partial file still
 // requires free space for the bytes that remain.
 //
-// DownloadAll fetches separate shard files concurrently, bounded by
+// DownloadAll fetches separate shard files in index order, bounded by
 // Options.ShardConcurrency. Each file keeps its own partial, state sidecar,
 // and progress snapshots. Results stay in source order.
 //
@@ -162,9 +162,9 @@ type Options struct {
 	// (default 4, clamped to 32).
 	Concurrency int
 	// ShardConcurrency is how many files DownloadAll fetches at once
-	// (default DefaultShardConcurrency, clamped to 32). One means the files
-	// still start in order, and a failure still cancels files that have not
-	// finished. The CLI should leave this at the default unless an operator
+	// (default DefaultShardConcurrency, clamped to 32). Files start in index
+	// order. A failure cancels in-flight files and files that have not
+	// started. The CLI should leave this at the default unless an operator
 	// flag overrides it.
 	ShardConcurrency int
 	// ChunkSize is the byte range per worker (default 8 MiB).
@@ -358,14 +358,19 @@ func (d *Downloader) Download(ctx context.Context, src Source) (Result, error) {
 	}, nil
 }
 
-// DownloadAll downloads every source with bounded concurrency. results[i]
+// DownloadAll downloads every source with bounded concurrency. Files start in
+// index order, and at most Options.ShardConcurrency run at once. results[i]
 // always corresponds to sources[i], including when a later shard finishes
-// first. On failure the returned error is the lowest-index real failure.
-// Sibling transfers are cancelled; a context cancellation caused by that
-// sibling is not reported in place of the original error. A cancelled parent
-// context is returned when it is the only failure. Duplicate destination
-// paths return ErrDuplicateDestination and a nil result slice before any
-// transfer starts.
+// first. A failure cancels in-flight siblings and does not start later files.
+//
+// The returned error is the lowest-index real failure among the errors those
+// transfers actually returned. Context cancellation and deadlines are used
+// only when every failure is a context stop, in which case the lowest-index
+// stop is returned. A lower-index transfer that is cancelled before it
+// returns its own error leaves the higher-index real failure as the result.
+// A cancelled parent context is returned when it is the only failure.
+// Duplicate destination paths return ErrDuplicateDestination and a nil result
+// slice before any transfer starts.
 func (d *Downloader) DownloadAll(ctx context.Context, sources []Source) ([]Result, error) {
 	if len(sources) == 0 {
 		return []Result{}, nil
@@ -386,37 +391,53 @@ func (d *Downloader) DownloadAll(ctx context.Context, sources []Source) ([]Resul
 	if limit < 1 {
 		limit = 1
 	}
-	sem := make(chan struct{}, limit)
+	jobs := make(chan int)
 	var wg sync.WaitGroup
-	for i := range sources {
+	for range limit {
 		wg.Add(1)
-		go func(i int) {
+		go func() {
 			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				results[i].Path = sources[i].Path
-				errs[i] = ctx.Err()
-				return
+			for index := range jobs {
+				if err := ctx.Err(); err != nil {
+					results[index].Path = sources[index].Path
+					errs[index] = err
+					continue
+				}
+				res, err := d.Download(ctx, sources[index])
+				if res.Path == "" {
+					res.Path = sources[index].Path
+				}
+				results[index] = res
+				if err != nil {
+					errs[index] = err
+					cancel()
+				}
 			}
-			if err := ctx.Err(); err != nil {
-				results[i].Path = sources[i].Path
-				errs[i] = err
-				return
-			}
-			res, err := d.Download(ctx, sources[i])
-			if res.Path == "" {
-				res.Path = sources[i].Path
-			}
-			results[i] = res
-			if err != nil {
-				errs[i] = err
-				cancel()
-			}
-		}(i)
+		}()
 	}
+
+	nextIndex := 0
+feed:
+	for nextIndex < len(sources) {
+		select {
+		case jobs <- nextIndex:
+			nextIndex++
+		case <-ctx.Done():
+			break feed
+		}
+	}
+	close(jobs)
 	wg.Wait()
+	if nextIndex < len(sources) {
+		stopErr := ctx.Err()
+		if stopErr == nil {
+			stopErr = context.Canceled
+		}
+		for ; nextIndex < len(sources); nextIndex++ {
+			results[nextIndex].Path = sources[nextIndex].Path
+			errs[nextIndex] = stopErr
+		}
+	}
 	if err := firstSourceError(sources, errs); err != nil {
 		return results, err
 	}

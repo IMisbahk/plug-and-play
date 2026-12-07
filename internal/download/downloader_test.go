@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -889,6 +890,8 @@ func TestDownloadAllCancelsSiblingsAndKeepsErrorOrder(t *testing.T) {
 }
 
 func TestDownloadAllLowestIndexErrorWins(t *testing.T) {
+	// One file at a time so the earlier 500 is observed before the later file
+	// starts. A later 404 must not replace that discovered failure.
 	body := patterned(8)
 	o := newOrigin(t, map[string][]byte{
 		"/one-Q8_0.gguf": body,
@@ -901,7 +904,7 @@ func TestDownloadAllLowestIndexErrorWins(t *testing.T) {
 		}
 	})
 	dir := t.TempDir()
-	results, err := o.downloader(t, Options{ShardConcurrency: 2, MaxRetries: -1}).DownloadAll(testContext(t), []Source{
+	results, err := o.downloader(t, Options{ShardConcurrency: 1, MaxRetries: -1}).DownloadAll(testContext(t), []Source{
 		{URL: o.base + "/one-Q8_0.gguf", Path: filepath.Join(dir, "one-Q8_0.gguf"), Quant: "Q8_0"},
 		{URL: o.base + "/two-Q8_0.gguf", Path: filepath.Join(dir, "two-Q8_0.gguf"), Quant: "Q8_0"},
 	})
@@ -916,6 +919,73 @@ func TestDownloadAllLowestIndexErrorWins(t *testing.T) {
 	}
 	if len(results) != 2 || results[0].Path == "" || results[1].Path == "" {
 		t.Fatalf("results = %+v", results)
+	}
+	_, hits, _ := o.snapshot()
+	if hits["/one-Q8_0.gguf"] == 0 || hits["/two-Q8_0.gguf"] != 0 {
+		t.Fatalf("hits = %+v", hits)
+	}
+}
+
+func TestFirstSourceErrorPrefersLowestDiscoveredFailure(t *testing.T) {
+	sources := []Source{
+		{Path: "one-Q8_0.gguf"},
+		{Path: "two-Q8_0.gguf"},
+		{Path: "three-Q8_0.gguf"},
+	}
+	err500 := statusErrorOf(http.MethodGet, "http://127.0.0.1/one-Q8_0.gguf", http.StatusInternalServerError)
+	err404 := statusErrorOf(http.MethodHead, "http://127.0.0.1/two-Q8_0.gguf", http.StatusNotFound)
+	canceled := &url.Error{Op: "HEAD", URL: "http://127.0.0.1/one-Q8_0.gguf", Err: context.Canceled}
+	cases := []struct {
+		name    string
+		errs    []error
+		want    string
+		wantIs  error
+		wantNot string
+	}{
+		{
+			name:    "lowest real error",
+			errs:    []error{err500, err404, context.Canceled},
+			want:    "file 1 of 3 (one-Q8_0.gguf)",
+			wantNot: "file 2 of 3",
+		},
+		{
+			name:   "cancelled lower index keeps the discovered higher error",
+			errs:   []error{canceled, err404, err500},
+			want:   "file 2 of 3 (two-Q8_0.gguf)",
+			wantIs: ErrNotFound,
+		},
+		{
+			name:   "success then cancellation then real error",
+			errs:   []error{nil, fmt.Errorf("download: %w", context.Canceled), err500},
+			want:   "file 3 of 3 (three-Q8_0.gguf)",
+			wantIs: err500,
+		},
+		{
+			name:   "only context stops use the lowest index",
+			errs:   []error{nil, context.DeadlineExceeded, context.Canceled},
+			want:   "file 2 of 3 (two-Q8_0.gguf)",
+			wantIs: context.DeadlineExceeded,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := firstSourceError(sources, tc.errs)
+			if err == nil {
+				t.Fatal("error = nil")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v", err)
+			}
+			if tc.wantNot != "" && strings.Contains(err.Error(), tc.wantNot) {
+				t.Fatalf("error = %v", err)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+	if err := firstSourceError(sources, []error{nil, nil, nil}); err != nil {
+		t.Fatalf("error = %v", err)
 	}
 }
 
