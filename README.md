@@ -29,9 +29,9 @@ pnp stats --json
 | `proxy`, `stats`, `logs`, `top` | Run and inspect the telemetry proxy |
 | `key create/list/usage/rotate/revoke` | Manage tenant credentials |
 | `ask`, `chat`, `embed` | Send inference requests |
-| `bench`, `cache-bench`, `connect` | Benchmark or generate client configuration |
+| `bench`, `cache-bench`, `tune`, `connect` | Benchmark or generate client configuration |
 | `completion`, `version` | Shell completion and build information |
 
 In chat, `Ctrl+T` toggles reasoning; `/clear`, `/model`, `/temp`, `/copy`, and `/stats` are available. In the cockpit, use Tab to switch views and `p` to cycle percentile windows. `--json` and redirected output avoid terminal styling and prompts.
 
-The automated one-command catalog selection and download, complete tuner wiring, and full deployment lifecycle are still in progress. The model explorer requires further integration with the solver. See `PLAN.MD` for the remaining work.
+The automated one-command catalog selection and download and full deployment lifecycle are still in progress. The model explorer needs `model list --spec model.json` to show a solver X-Ray for that model. `tune --plan plan.json` temporarily changes the router preset and restarts its service for each candidate; `--apply` keeps the winner. See `PLAN.MD` for the remaining work.
