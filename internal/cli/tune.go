@@ -33,6 +33,15 @@ func (a *app) registerTune(root *cobra.Command) {
 		if e = json.Unmarshal(raw, &plan); e != nil {
 			return fmt.Errorf("tune: plan: %w", e)
 		}
+		if plan.ModelID == "" {
+			var wrapped struct {
+				Plan solver.Plan `json:"plan"`
+			}
+			if err := json.Unmarshal(raw, &wrapped); err != nil {
+				return fmt.Errorf("tune: plan: %w", err)
+			}
+			plan = wrapped.Plan
+		}
 		if _, e = solver.BuildFlags(plan); e != nil {
 			return e
 		}
