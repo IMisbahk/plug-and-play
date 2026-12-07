@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +31,8 @@ const (
 )
 
 // ChatMessage is one turn in a conversation. Reasoning holds streamed
-// <think>/reasoning_content output that is kept out of the model context.
+// <think> blocks and reasoning_content. It is rendered in the drawer and is
+// never sent back to the model.
 type ChatMessage struct {
 	Role      ChatRole
 	Content   string
@@ -86,7 +89,7 @@ type ChatConfig struct {
 	Endpoint      string
 	APIKey        string
 	Model         string
-	Temperature   float64
+	Temperature   float64 // zero selects the default 0.7; /temp can set 0 later
 	SystemPrompt  string
 	ContextWindow int
 	HTTPClient    *http.Client
@@ -98,25 +101,27 @@ type ChatConfig struct {
 
 // ChatModel is the full-screen streaming chat view.
 type ChatModel struct {
-	cfg           ChatConfig
-	streamer      ChatStreamer
-	theme         Theme
-	now           func() time.Time
-	clipboard     func(string) error
-	baseCtx       context.Context
-	messages      []ChatMessage
-	input         []rune
-	width         int
-	height        int
-	streaming     bool
-	reasoningOpen bool
-	stats         ChatStats
-	status        string
-	lastErr       error
-	requestAt     time.Time
-	firstToken    bool
-	stream        <-chan ChatDelta
-	cancel        context.CancelFunc
+	cfg            ChatConfig
+	streamer       ChatStreamer
+	theme          Theme
+	now            func() time.Time
+	clipboard      func(string) error
+	baseCtx        context.Context
+	messages       []ChatMessage
+	input          []rune
+	width          int
+	height         int
+	streaming      bool
+	reasoningOpen  bool
+	stats          ChatStats
+	status         string
+	lastErr        error
+	requestAt      time.Time
+	firstToken     bool
+	stream         <-chan ChatDelta
+	cancel         context.CancelFunc
+	thinkRaw       strings.Builder
+	extraReasoning strings.Builder
 }
 
 var _ tea.Model = (*ChatModel)(nil)
@@ -194,6 +199,9 @@ func (m *ChatModel) Temperature() float64 { return m.cfg.Temperature }
 // RunChat starts the Bubble Tea program. It is the entry point used by the CLI
 // layer; callers must only invoke it on a real TTY.
 func RunChat(ctx context.Context, cfg ChatConfig) error {
+	if !Interactive(false, os.Stdin, os.Stdout) {
+		return errors.New("chat: interactive terminal required")
+	}
 	m := NewChatModel(cfg)
 	m.SetContext(ctx)
 	_, err := tea.NewProgram(m).Run()
@@ -203,8 +211,18 @@ func RunChat(ctx context.Context, cfg ChatConfig) error {
 	return nil
 }
 
-// Init implements tea.Model.
-func (m *ChatModel) Init() tea.Cmd { return nil }
+// Init implements tea.Model. A cancellable parent context ends the session
+// without a goroutine leak: context.Background has a nil Done channel.
+func (m *ChatModel) Init() tea.Cmd {
+	if m.baseCtx == nil || m.baseCtx.Done() == nil {
+		return nil
+	}
+	ctx := m.baseCtx
+	return func() tea.Msg {
+		<-ctx.Done()
+		return chatParentDoneMsg{}
+	}
+}
 
 // Update implements tea.Model.
 func (m *ChatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -220,7 +238,7 @@ func (m *ChatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case chatStreamStartMsg:
 		if msg.err != nil {
 			m.streaming = false
-			m.lastErr = msg.err
+			m.lastErr = errors.New(chatScrubSecrets(msg.err.Error()))
 			m.cancel = nil
 			return m, nil
 		}
@@ -232,12 +250,8 @@ func (m *ChatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.Err != nil {
-			m.lastErr = msg.Err
-			m.streaming = false
-			if m.cancel != nil {
-				m.cancel()
-				m.cancel = nil
-			}
+			m.lastErr = errors.New(chatScrubSecrets(msg.Err.Error()))
+			m.finishStream()
 			return m, nil
 		}
 		m.applyDelta(ChatDelta(msg))
@@ -248,6 +262,11 @@ func (m *ChatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.finishStream()
 		return m, nil
+	case chatParentDoneMsg:
+		if m.streaming {
+			m.finishStream()
+		}
+		return m, tea.Quit
 	}
 	return m, nil
 }
@@ -261,6 +280,8 @@ type chatStreamStartMsg struct {
 type chatStreamDeltaMsg ChatDelta
 
 type chatStreamClosedMsg struct{}
+
+type chatParentDoneMsg struct{}
 
 func waitChatDelta(ch <-chan ChatDelta) tea.Cmd {
 	return func() tea.Msg {
@@ -288,11 +309,7 @@ func (m *ChatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "esc":
 		if m.streaming {
-			if m.cancel != nil {
-				m.cancel()
-				m.cancel = nil
-			}
-			m.streaming = false
+			m.finishStream()
 			m.status = "response cancelled"
 		} else {
 			m.input = nil
@@ -303,14 +320,15 @@ func (m *ChatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if line == "" {
 			return m, nil
 		}
-		m.input = nil
 		if strings.HasPrefix(line, "/") {
+			m.input = nil
 			return m, m.handleSlash(line)
 		}
 		if m.streaming {
 			m.status = "wait for the current response or press esc"
 			return m, nil
 		}
+		m.input = nil
 		return m, m.send(line)
 	case "shift+enter", "alt+enter":
 		m.input = append(m.input, '\n')
@@ -329,31 +347,40 @@ func (m *ChatModel) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *ChatModel) clearConversation() {
+	if m.cancel != nil {
+		cancel := m.cancel
+		m.cancel = nil
+		cancel()
+	}
 	m.messages = nil
 	m.input = nil
 	m.stats = ChatStats{}
 	m.lastErr = nil
 	m.status = ""
 	m.streaming = false
-	if m.cancel != nil {
-		m.cancel()
-		m.cancel = nil
-	}
 	m.stream = nil
+	m.reasoningOpen = false
+	m.firstToken = true
+	m.requestAt = time.Time{}
+	m.resetThink()
+}
+
+func (m *ChatModel) resetThink() {
+	m.thinkRaw.Reset()
+	m.extraReasoning.Reset()
 }
 
 func (m *ChatModel) send(prompt string) tea.Cmd {
 	m.messages = append(m.messages, ChatMessage{Role: ChatRoleUser, Content: prompt})
 	m.messages = append(m.messages, ChatMessage{Role: ChatRoleAssistant})
+	m.resetThink()
 	m.streaming = true
-	m.reasoningOpen = false
 	m.stats = ChatStats{}
 	m.lastErr = nil
 	m.status = ""
 	m.requestAt = m.now()
 	m.firstToken = true
-	req := m.buildRequest()
-	return m.startStream(req)
+	return m.startStream(m.buildRequest())
 }
 
 func (m *ChatModel) buildRequest() ChatRequest {
@@ -389,39 +416,69 @@ func (m *ChatModel) startStream(req ChatRequest) tea.Cmd {
 }
 
 func (m *ChatModel) applyDelta(d ChatDelta) {
-	if d.Content != "" || d.Reasoning != "" {
-		if m.firstToken {
-			m.stats.TTFT = m.now().Sub(m.requestAt)
-			m.firstToken = false
-		}
-		if len(m.messages) > 0 {
-			reply := &m.messages[len(m.messages)-1]
-			reply.Content += d.Content
-			reply.Reasoning += d.Reasoning
-		}
+	if d.Content != "" {
+		m.thinkRaw.WriteString(d.Content)
 	}
+	if d.Reasoning != "" {
+		m.extraReasoning.WriteString(d.Reasoning)
+	}
+	m.projectThink(false)
 	if d.Usage != nil {
 		m.stats.PromptTokens = d.Usage.PromptTokens
 		m.stats.CompletionTokens = d.Usage.CompletionTokens
 		m.stats.CachedTokens = d.Usage.CachedTokens
 	}
+	m.refreshStats(false)
 }
 
-func (m *ChatModel) finishStream() {
-	m.streaming = false
-	m.stream = nil
-	m.cancel = nil
-	m.stats.Elapsed = m.now().Sub(m.requestAt)
+// projectThink writes the visible answer and the reasoning drawer from the
+// raw token buffer. Incomplete tags stay hidden until final is set.
+func (m *ChatModel) projectThink(final bool) {
+	content, reasoning := splitThink(m.thinkRaw.String(), final)
+	if extra := m.extraReasoning.String(); extra != "" {
+		if reasoning != "" {
+			reasoning = extra + reasoning
+		} else {
+			reasoning = extra
+		}
+	}
+	if (content != "" || reasoning != "") && m.firstToken {
+		m.stats.TTFT = m.now().Sub(m.requestAt)
+		m.firstToken = false
+	}
+	if len(m.messages) == 0 {
+		return
+	}
+	reply := &m.messages[len(m.messages)-1]
+	if reply.Role != ChatRoleAssistant {
+		return
+	}
+	reply.Content = content
+	reply.Reasoning = reasoning
+}
+
+func (m *ChatModel) refreshStats(commitEstimate bool) {
+	if m.requestAt.IsZero() {
+		return
+	}
+	elapsed := m.now().Sub(m.requestAt)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	m.stats.Elapsed = elapsed
 	completion := m.stats.CompletionTokens
 	if completion == 0 && len(m.messages) > 0 {
-		completion = chatEstimateTokens(m.messages[len(m.messages)-1].Content)
-		m.stats.CompletionTokens = completion
+		estimate := chatEstimateTokens(m.messages[len(m.messages)-1].Content)
+		if commitEstimate {
+			m.stats.CompletionTokens = estimate
+		}
+		completion = estimate
 	}
-	if secs := m.stats.Elapsed.Seconds(); secs > 0 {
+	if secs := elapsed.Seconds(); secs > 0 && completion > 0 {
 		m.stats.TokPerSec = float64(completion) / secs
 	}
 	total := m.stats.PromptTokens + completion
-	if m.cfg.ContextWindow > 0 {
+	if m.cfg.ContextWindow > 0 && total > 0 {
 		m.stats.CtxPercent = 100 * float64(total) / float64(m.cfg.ContextWindow)
 	}
 	if m.stats.PromptTokens > 0 {
@@ -429,19 +486,35 @@ func (m *ChatModel) finishStream() {
 	}
 }
 
+func (m *ChatModel) finishStream() {
+	m.streaming = false
+	m.stream = nil
+	if m.cancel != nil {
+		cancel := m.cancel
+		m.cancel = nil
+		cancel()
+	}
+	m.projectThink(true)
+	m.refreshStats(true)
+}
+
 func (m *ChatModel) handleSlash(line string) tea.Cmd {
 	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return nil
+	}
 	cmd := fields[0]
 	switch cmd {
 	case "/clear":
 		m.clearConversation()
 		m.status = "conversation cleared"
 	case "/model":
-		if len(fields) < 2 {
+		name := strings.TrimSpace(strings.TrimPrefix(line, "/model"))
+		if name == "" {
 			m.status = "usage: /model <name>"
 			break
 		}
-		m.cfg.Model = fields[1]
+		m.cfg.Model = name
 		m.status = "model → " + m.cfg.Model
 	case "/temp":
 		if len(fields) < 2 {
@@ -466,7 +539,7 @@ func (m *ChatModel) handleSlash(line string) tea.Cmd {
 			break
 		}
 		if err := m.clipboard(text); err != nil {
-			m.status = "copy: " + err.Error()
+			m.status = "copy: " + chatScrubSecrets(err.Error())
 			break
 		}
 		m.status = "copied last response"
@@ -535,8 +608,17 @@ func (m *ChatModel) View() tea.View {
 		status = m.theme.Muted.Render(status)
 	}
 
-	content := lipgloss.JoinVertical(lipgloss.Left, header, transcript, input, footer, status)
-	v := tea.NewView(content)
+	parts := []string{header, transcript, input, footer}
+	if status != "" {
+		parts = append(parts, status)
+	}
+	body := lipgloss.JoinVertical(lipgloss.Left, parts...)
+	frameWidth := width - 2
+	if frameWidth < 8 {
+		frameWidth = width
+	}
+	body = m.theme.Border.Width(frameWidth).Render(body)
+	v := tea.NewView(body)
 	v.AltScreen = true
 	v.WindowTitle = "pnp chat"
 	return v
@@ -616,10 +698,12 @@ type chatStreamOption struct {
 }
 
 type chatWireDelta struct {
-	Content          string `json:"content"`
-	ReasoningContent string `json:"reasoning_content"`
-	Reasoning        string `json:"reasoning"`
-	Text             string `json:"text"`
+	Content          json.RawMessage `json:"content"`
+	ReasoningContent string          `json:"reasoning_content"`
+	Reasoning        string          `json:"reasoning"`
+	Thinking         string          `json:"thinking"`
+	Text             string          `json:"text"`
+	Type             string          `json:"type"`
 }
 
 type chatWireChoice struct {
@@ -643,7 +727,10 @@ type chatWireChunk struct {
 	Choices []chatWireChoice `json:"choices"`
 	Delta   chatWireDelta    `json:"delta"`
 	Usage   *chatWireUsage   `json:"usage"`
-	Error   *struct {
+	Message struct {
+		Usage *chatWireUsage `json:"usage"`
+	} `json:"message"`
+	Error *struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
 	} `json:"error"`
@@ -683,7 +770,7 @@ func (h *ChatHTTPStreamer) Stream(ctx context.Context, req ChatRequest) (<-chan 
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("chat: request failed: %w", err)
+		return nil, fmt.Errorf("chat: request failed: %s", chatScrubSecrets(err.Error()))
 	}
 	if resp.StatusCode != http.StatusOK {
 		// Deliberately omit the response body: it may echo credentials.
@@ -715,60 +802,147 @@ func chatCompletionURL(endpoint string) string {
 
 func parseChatSSE(ctx context.Context, r io.Reader, out chan<- ChatDelta) {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") {
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" {
-			continue
-		}
-		if data == "[DONE]" {
+	scanner.Buffer(make([]byte, 0, 64*1024), 8<<20)
+	var data []string
+	stop := false
+	flush := func() {
+		if stop || len(data) == 0 {
+			data = data[:0]
 			return
 		}
-		var chunk chatWireChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			continue // tolerate keep-alives and provider-specific frames
-		}
-		if chunk.Error != nil {
-			select {
-			case out <- ChatDelta{Err: errors.New("chat: upstream returned an error frame")}:
-			case <-ctx.Done():
-			}
-			return
-		}
-		delta := ChatDelta{}
-		if len(chunk.Choices) > 0 {
-			choice := chunk.Choices[0]
-			delta.Content = firstNonEmpty(choice.Delta.Content, choice.Delta.Text, choice.Message.Content)
-			delta.Reasoning = firstNonEmpty(choice.Delta.ReasoningContent, choice.Delta.Reasoning, choice.Message.ReasoningContent)
-		} else {
-			delta.Content = firstNonEmpty(chunk.Delta.Content, chunk.Delta.Text)
-			delta.Reasoning = firstNonEmpty(chunk.Delta.ReasoningContent, chunk.Delta.Reasoning)
-		}
-		if chunk.Usage != nil {
-			delta.Usage = chatUsageFromWire(chunk.Usage)
-		}
-		if delta.Content == "" && delta.Reasoning == "" && delta.Usage == nil {
-			continue
-		}
-		select {
-		case out <- delta:
-		case <-ctx.Done():
-			return
+		payload := strings.Join(data, "\n")
+		data = data[:0]
+		if !emitChatPayload(ctx, payload, out) {
+			stop = true
 		}
 	}
-	if err := scanner.Err(); err != nil && ctx.Err() == nil {
-		select {
-		case out <- ChatDelta{Err: fmt.Errorf("chat: read stream: %w", err)}:
-		case <-ctx.Done():
+	for !stop && scanner.Scan() {
+		if ctx.Err() != nil {
+			return
+		}
+		line := strings.TrimRight(scanner.Text(), "\r")
+		if strings.TrimSpace(line) == "" {
+			flush()
+			continue
+		}
+		trimmed := strings.TrimLeft(line, " \t")
+		switch {
+		case strings.HasPrefix(trimmed, ":"), strings.HasPrefix(trimmed, "event:"):
+			continue
+		case strings.HasPrefix(trimmed, "data:"):
+			data = append(data, strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")))
 		}
 	}
+	if !stop && ctx.Err() == nil {
+		flush()
+	}
+	if err := scanner.Err(); err != nil && ctx.Err() == nil && !stop {
+		sendChatDelta(ctx, out, ChatDelta{Err: fmt.Errorf("chat: read stream: %s", chatScrubSecrets(err.Error()))})
+	}
+}
+
+func emitChatPayload(ctx context.Context, payload string, out chan<- ChatDelta) bool {
+	payload = strings.TrimSpace(payload)
+	if payload == "" {
+		return true
+	}
+	if payload == "[DONE]" {
+		return false
+	}
+	var chunk chatWireChunk
+	if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+		return true
+	}
+	if chunk.Error != nil {
+		// The provider message can echo the bearer token. Keep the frame generic.
+		return sendChatDelta(ctx, out, ChatDelta{Err: errors.New("chat: upstream returned an error frame")})
+	}
+	delta := chatDeltaFromChunk(chunk)
+	if delta.Content == "" && delta.Reasoning == "" && delta.Usage == nil {
+		return true
+	}
+	return sendChatDelta(ctx, out, delta)
+}
+
+func sendChatDelta(ctx context.Context, out chan<- ChatDelta, delta ChatDelta) bool {
+	select {
+	case out <- delta:
+		return delta.Err == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func chatDeltaFromChunk(chunk chatWireChunk) ChatDelta {
+	var content, reasoning string
+	if len(chunk.Choices) > 0 {
+		choice := chunk.Choices[0]
+		content, reasoning = chatFieldsFromDelta(choice.Delta)
+		if content == "" && reasoning == "" {
+			content, reasoning = chatFieldsFromDelta(choice.Message)
+		}
+	} else {
+		content, reasoning = chatFieldsFromDelta(chunk.Delta)
+	}
+	out := ChatDelta{Content: content, Reasoning: reasoning}
+	usage := chunk.Usage
+	if usage == nil {
+		usage = chunk.Message.Usage
+	}
+	if usage != nil {
+		out.Usage = chatUsageFromWire(usage)
+	}
+	return out
+}
+
+func chatFieldsFromDelta(d chatWireDelta) (string, string) {
+	text, thought := chatDecodeText(d.Content)
+	switch d.Type {
+	case "thinking_delta":
+		return "", firstNonEmpty(d.Thinking, d.Text, text, thought)
+	case "text_delta":
+		return firstNonEmpty(d.Text, text), ""
+	default:
+		content := text
+		if content == "" {
+			content = d.Text
+		}
+		reasoning := thought
+		if extra := firstNonEmpty(d.ReasoningContent, d.Reasoning, d.Thinking); extra != "" {
+			reasoning += extra
+		}
+		return content, reasoning
+	}
+}
+
+func chatDecodeText(raw json.RawMessage) (content, reasoning string) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return "", ""
+	}
+	if raw[0] == '"' {
+		var text string
+		if err := json.Unmarshal(raw, &text); err != nil {
+			return "", ""
+		}
+		return text, ""
+	}
+	if raw[0] == '[' {
+		var parts []struct {
+			Text     string `json:"text"`
+			Thinking string `json:"thinking"`
+		}
+		if err := json.Unmarshal(raw, &parts); err != nil {
+			return "", ""
+		}
+		var visible, thought strings.Builder
+		for _, part := range parts {
+			visible.WriteString(part.Text)
+			thought.WriteString(part.Thinking)
+		}
+		return visible.String(), thought.String()
+	}
+	return "", ""
 }
 
 func chatUsageFromWire(w *chatWireUsage) *ChatUsage {
@@ -833,9 +1007,15 @@ func renderChatMarkdown(src string, width int, th Theme) []string {
 			continue
 		}
 		if inCode {
-			for _, l := range chatWrap(raw, width-2) {
+			for _, l := range chatWrapRunes(raw, width-2) {
 				out = append(out, th.Muted.Render("  "+l))
 			}
+			continue
+		}
+		if marker, body, ok := chatOrderedItem(trimmed); ok {
+			pad := strings.Repeat(" ", utf8.RuneCountInString(marker)+2)
+			itemWidth := width - utf8.RuneCountInString(marker) - 2
+			out = append(out, prefixChatLines(marker+". ", pad, renderChatProse(body, itemWidth, th, bold))...)
 			continue
 		}
 		switch {
@@ -847,53 +1027,176 @@ func renderChatMarkdown(src string, width int, th Theme) []string {
 				out = append(out, th.Title.Render(l))
 			}
 		case strings.HasPrefix(trimmed, "- "), strings.HasPrefix(trimmed, "* "):
-			for i, l := range chatWrap(trimmed[2:], width-2) {
-				prefix := "  "
-				if i == 0 {
-					prefix = "• "
-				}
-				out = append(out, prefix+renderChatInline(l, th, bold))
-			}
+			out = append(out, prefixChatLines("• ", "  ", renderChatProse(trimmed[2:], width-2, th, bold))...)
 		case strings.HasPrefix(trimmed, ">"):
 			for _, l := range chatWrap(strings.TrimSpace(strings.TrimPrefix(trimmed, ">")), width-2) {
 				out = append(out, th.Muted.Render("│ "+l))
 			}
 		default:
-			for _, l := range chatWrap(trimmed, width) {
-				out = append(out, renderChatInline(l, th, bold))
-			}
+			out = append(out, renderChatProse(trimmed, width, th, bold)...)
 		}
 	}
 	return out
 }
 
-func renderChatInline(s string, th Theme, bold lipgloss.Style) string {
+const (
+	chatSpanPlain = iota
+	chatSpanBold
+	chatSpanCode
+)
+
+type chatSpan struct {
+	text string
+	kind int
+}
+
+func renderChatProse(s string, width int, th Theme, bold lipgloss.Style) []string {
+	if width < 1 {
+		width = 1
+	}
+	spans := parseChatSpans(s)
+	if len(spans) == 0 {
+		return nil
+	}
+	type piece struct {
+		text  string
+		kind  int
+		space bool
+	}
+	var pieces []piece
+	for _, span := range spans {
+		parts := strings.Split(span.text, " ")
+		for i, part := range parts {
+			if i > 0 {
+				pieces = append(pieces, piece{kind: span.kind, space: true})
+			}
+			if part != "" {
+				pieces = append(pieces, piece{text: part, kind: span.kind})
+			}
+		}
+	}
+	styleOf := func(kind int, text string) string {
+		switch kind {
+		case chatSpanCode:
+			return th.Accent.Render(text)
+		case chatSpanBold:
+			return bold.Render(text)
+		default:
+			return text
+		}
+	}
+	var lines []string
 	var b strings.Builder
-	inBold, inCode := false, false
+	col := 0
+	flush := func() {
+		lines = append(lines, b.String())
+		b.Reset()
+		col = 0
+	}
+	for _, piece := range pieces {
+		if piece.space {
+			if col > 0 && col+1 > width {
+				flush()
+				continue
+			}
+			if col > 0 {
+				b.WriteByte(' ')
+				col++
+			}
+			continue
+		}
+		runes := []rune(piece.text)
+		if col > 0 && col+len(runes) > width {
+			flush()
+		}
+		for len(runes) > 0 {
+			room := width - col
+			if room <= 0 {
+				flush()
+				room = width
+			}
+			n := room
+			if n > len(runes) {
+				n = len(runes)
+			}
+			b.WriteString(styleOf(piece.kind, string(runes[:n])))
+			col += n
+			runes = runes[n:]
+			if len(runes) > 0 {
+				flush()
+			}
+		}
+	}
+	if b.Len() > 0 || len(lines) == 0 {
+		lines = append(lines, b.String())
+	}
+	return lines
+}
+
+func parseChatSpans(s string) []chatSpan {
+	var spans []chatSpan
+	var b strings.Builder
+	kind := chatSpanPlain
+	flush := func() {
+		if b.Len() == 0 {
+			return
+		}
+		spans = append(spans, chatSpan{text: b.String(), kind: kind})
+		b.Reset()
+	}
 	for i := 0; i < len(s); {
-		if !inCode && strings.HasPrefix(s[i:], "**") {
-			inBold = !inBold
+		if kind != chatSpanCode && strings.HasPrefix(s[i:], "**") {
+			flush()
+			if kind == chatSpanBold {
+				kind = chatSpanPlain
+			} else {
+				kind = chatSpanBold
+			}
 			i += 2
 			continue
 		}
 		if strings.HasPrefix(s[i:], "`") {
-			inCode = !inCode
+			flush()
+			if kind == chatSpanCode {
+				kind = chatSpanPlain
+			} else {
+				kind = chatSpanCode
+			}
 			i++
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
+		b.WriteRune(r)
 		i += size
-		chunk := string(r)
-		switch {
-		case inCode:
-			b.WriteString(th.Accent.Render(chunk))
-		case inBold:
-			b.WriteString(bold.Render(chunk))
-		default:
-			b.WriteString(chunk)
-		}
 	}
-	return b.String()
+	flush()
+	return spans
+}
+
+func prefixChatLines(first, rest string, lines []string) []string {
+	if len(lines) == 0 {
+		return []string{first}
+	}
+	out := make([]string, len(lines))
+	for i, line := range lines {
+		if i == 0 {
+			out[i] = first + line
+			continue
+		}
+		out[i] = rest + line
+	}
+	return out
+}
+
+func chatOrderedItem(s string) (marker, body string, ok bool) {
+	i := 0
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == 0 || i > 4 || i+2 > len(s) || s[i] != '.' || s[i+1] != ' ' {
+		return "", "", false
+	}
+	return s[:i], s[i+2:], true
 }
 
 func chatWrap(s string, width int) []string {
@@ -948,4 +1251,117 @@ func chatFormatDuration(d time.Duration) string {
 		return fmt.Sprintf("%dms", d.Milliseconds())
 	}
 	return fmt.Sprintf("%.1fs", d.Seconds())
+}
+
+func chatWrapRunes(s string, width int) []string {
+	if width < 1 {
+		width = 1
+	}
+	if s == "" {
+		return []string{""}
+	}
+	runes := []rune(s)
+	lines := make([]string, 0, (len(runes)/width)+1)
+	for len(runes) > 0 {
+		n := width
+		if n > len(runes) {
+			n = len(runes)
+		}
+		lines = append(lines, string(runes[:n]))
+		runes = runes[n:]
+	}
+	return lines
+}
+
+const (
+	thinkOpen  = "<think>"
+	thinkClose = "</think>"
+)
+
+var (
+	chatSecretRE   = regexp.MustCompile(`sk-pnp-[A-Za-z0-9_-]+`)
+	chatUserInfoRE = regexp.MustCompile(`://[^/\s:@]+:[^/\s@]+@`)
+)
+
+func chatScrubSecrets(s string) string {
+	s = chatSecretRE.ReplaceAllString(s, "sk-pnp-redacted")
+	return chatUserInfoRE.ReplaceAllString(s, "://")
+}
+
+// splitThink pulls explicit <think> blocks, and a leading implicit reasoning
+// prefix closed by </think>, out of model content. When final is false, a
+// trailing incomplete tag is withheld so it is not shown mid-stream.
+func splitThink(raw string, final bool) (content, reasoning string) {
+	var visible, thought strings.Builder
+	s := raw
+	implicit := true
+	for len(s) > 0 {
+		open := strings.Index(s, thinkOpen)
+		close := strings.Index(s, thinkClose)
+		switch {
+		case open >= 0 && (close < 0 || open < close):
+			implicit = false
+			visible.WriteString(s[:open])
+			s = s[open+len(thinkOpen):]
+			end := strings.Index(s, thinkClose)
+			if end < 0 {
+				rest := s
+				if !final {
+					rest = chatTrimPartialTag(s, thinkClose)
+				}
+				thought.WriteString(rest)
+				s = ""
+				continue
+			}
+			thought.WriteString(s[:end])
+			s = trimOneNewline(s[end+len(thinkClose):])
+		case close >= 0 && implicit:
+			thought.WriteString(s[:close])
+			s = trimOneNewline(s[close+len(thinkClose):])
+			implicit = false
+		case close >= 0:
+			visible.WriteString(s[:close+len(thinkClose)])
+			s = s[close+len(thinkClose):]
+		default:
+			rest := s
+			if !final {
+				rest = chatTrimPartialTag(s, thinkOpen)
+				rest = chatTrimPartialTag(rest, thinkClose)
+			}
+			visible.WriteString(rest)
+			s = ""
+		}
+	}
+	return visible.String(), strings.Trim(thought.String(), "\n")
+}
+
+func trimOneNewline(s string) string {
+	if strings.HasPrefix(s, "\r\n") {
+		return s[2:]
+	}
+	if strings.HasPrefix(s, "\n") {
+		return s[1:]
+	}
+	return s
+}
+
+func chatTrimPartialTag(s, tag string) string {
+	n := chatPartialSuffix(s, tag)
+	if n == 0 {
+		return s
+	}
+	return s[:len(s)-n]
+}
+
+func chatPartialSuffix(s, tag string) int {
+	maxLen := len(tag) - 1
+	if maxLen > len(s) {
+		maxLen = len(s)
+	}
+	for n := maxLen; n > 0; n-- {
+		if strings.HasPrefix(tag, s[len(s)-n:]) {
+			return n
+		}
+	}
+	return 0
 }

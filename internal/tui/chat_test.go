@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -198,6 +199,9 @@ func TestChatStreamingStateAndFooter(t *testing.T) {
 	if strings.Contains(view, "sk-pnp-super-secret") {
 		t.Fatal("view leaked the API key")
 	}
+	if fake.context() == nil || fake.context().Err() == nil {
+		t.Fatal("completed stream context was not cancelled")
+	}
 
 	req := fake.request()
 	if req.Model != "qwen-test" || req.SystemPrompt != "be helpful" || req.Temperature != 0.7 {
@@ -239,6 +243,10 @@ func TestChatSlashCommands(t *testing.T) {
 	m.handleSlash("/model llama3")
 	if m.ModelName() != "llama3" || !strings.Contains(m.status, "llama3") {
 		t.Fatalf("model: %q / %q", m.ModelName(), m.status)
+	}
+	m.handleSlash("/model qwen test")
+	if m.ModelName() != "qwen test" {
+		t.Fatalf("model name = %q", m.ModelName())
 	}
 	m.handleSlash("/temp 1.25")
 	if m.Temperature() != 1.25 || !strings.Contains(m.status, "1.25") {
@@ -348,6 +356,9 @@ func TestChatSubmitWhileStreamingIsRejected(t *testing.T) {
 	cmd = submitChat(t, m)
 	if cmd != nil || !strings.Contains(m.status, "wait for the current response") {
 		t.Fatalf("second submit: cmd=%v status=%q", cmd, m.status)
+	}
+	if string(m.input) != "two" {
+		t.Fatalf("input dropped while streaming: %q", string(m.input))
 	}
 	if len(m.Messages()) != 2 {
 		t.Fatalf("messages = %d, want 2", len(m.Messages()))
@@ -581,5 +592,265 @@ func TestChatViewWithoutStats(t *testing.T) {
 		if !strings.Contains(content, want) {
 			t.Fatalf("view missing %q:\n%s", want, content)
 		}
+	}
+}
+
+type scriptedChatStreamer struct {
+	mu     sync.Mutex
+	reqs   []ChatRequest
+	script [][]ChatDelta
+}
+
+func (s *scriptedChatStreamer) Stream(ctx context.Context, req ChatRequest) (<-chan ChatDelta, error) {
+	_ = ctx
+	copied := req
+	copied.Messages = append([]ChatMessage(nil), req.Messages...)
+	s.mu.Lock()
+	s.reqs = append(s.reqs, copied)
+	var deltas []ChatDelta
+	if len(s.script) > 0 {
+		deltas = s.script[0]
+		s.script = s.script[1:]
+	}
+	s.mu.Unlock()
+	ch := make(chan ChatDelta, len(deltas))
+	for _, delta := range deltas {
+		ch <- delta
+	}
+	close(ch)
+	return ch, nil
+}
+
+func (s *scriptedChatStreamer) requests() []ChatRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]ChatRequest, len(s.reqs))
+	copy(out, s.reqs)
+	return out
+}
+
+func drainChat(t *testing.T, m *ChatModel, cmd tea.Cmd) {
+	t.Helper()
+	for i := 0; cmd != nil; i++ {
+		if i > 32 {
+			t.Fatal("chat command chain did not finish")
+		}
+		cmd = updateChat(t, m, cmd())
+	}
+}
+
+func TestChatThinkTagsStayOutOfContext(t *testing.T) {
+	script := &scriptedChatStreamer{script: [][]ChatDelta{
+		{
+			{Content: "<thi"},
+			{Content: "nk>hidden-plan</think>\nShown"},
+		},
+		{{Content: "ok"}},
+	}}
+	var copied string
+	m := NewChatModel(ChatConfig{
+		Streamer:  script,
+		Clipboard: func(s string) error { copied = s; return nil },
+		Now:       func() time.Time { return time.Unix(10, 0) },
+	})
+	updateChat(t, m, tea.WindowSizeMsg{Width: 80, Height: 24})
+	typeChat(t, m, "hi")
+	drainChat(t, m, submitChat(t, m))
+
+	msgs := m.Messages()
+	if len(msgs) != 2 || msgs[1].Content != "Shown" || msgs[1].Reasoning != "hidden-plan" {
+		t.Fatalf("turn = %#v", msgs)
+	}
+	collapsed := chatPlain(m.View().Content)
+	if strings.Contains(collapsed, "hidden-plan") || strings.Contains(collapsed, "<think>") || !strings.Contains(collapsed, "Shown") {
+		t.Fatalf("collapsed view:\n%s", collapsed)
+	}
+	updateChat(t, m, chatCtrl('t'))
+	if !strings.Contains(chatPlain(m.View().Content), "hidden-plan") {
+		t.Fatal("expanded drawer hid the reasoning")
+	}
+	m.input = []rune("/copy")
+	submitChat(t, m)
+	if copied != "Shown" {
+		t.Fatalf("copy = %q", copied)
+	}
+
+	typeChat(t, m, "next")
+	drainChat(t, m, submitChat(t, m))
+	reqs := script.requests()
+	if len(reqs) != 2 {
+		t.Fatalf("requests = %d", len(reqs))
+	}
+	follow := reqs[1]
+	for _, msg := range follow.Messages {
+		if strings.Contains(msg.Content, "hidden-plan") || strings.Contains(msg.Content, "<think>") {
+			t.Fatalf("reasoning leaked into context: %#v", follow.Messages)
+		}
+	}
+	if len(follow.Messages) != 3 || follow.Messages[1].Content != "Shown" || follow.Messages[2].Content != "next" {
+		t.Fatalf("follow-up messages = %#v", follow.Messages)
+	}
+}
+
+func TestSplitThinkImplicitAndPartial(t *testing.T) {
+	content, reasoning := splitThink("quiet plan</think>\nShown", true)
+	if content != "Shown" || reasoning != "quiet plan" {
+		t.Fatalf("implicit = %q / %q", content, reasoning)
+	}
+	content, reasoning = splitThink("Answer <thi", false)
+	if strings.Contains(content, "<") || !strings.Contains(content, "Answer") || reasoning != "" {
+		t.Fatalf("partial = %q / %q", content, reasoning)
+	}
+	content, reasoning = splitThink("Answer <thi", true)
+	if content != "Answer <thi" {
+		t.Fatalf("final partial = %q", content)
+	}
+}
+
+func TestChatLiveFooterDuringStream(t *testing.T) {
+	base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	clock := &fakeChatClock{t: base}
+	ch := make(chan ChatDelta, 1)
+	m := NewChatModel(ChatConfig{
+		Streamer:      &fakeChatStreamer{ch: ch},
+		Now:           clock.now,
+		ContextWindow: 32768,
+	})
+	typeChat(t, m, "hello")
+	cmd := submitChat(t, m)
+	start := cmd().(chatStreamStartMsg)
+	cmd = updateChat(t, m, start)
+	clock.set(base.Add(250 * time.Millisecond))
+	ch <- ChatDelta{Content: "hello world"}
+	updateChat(t, m, cmd())
+	if !m.streaming {
+		t.Fatal("stream ended before close")
+	}
+	stats := m.Stats()
+	if stats.TTFT != 250*time.Millisecond {
+		t.Fatalf("live TTFT = %v", stats.TTFT)
+	}
+	if stats.TokPerSec != 12 {
+		t.Fatalf("live tok/s = %v, want 12", stats.TokPerSec)
+	}
+	view := m.View().Content
+	for _, want := range []string{"TTFT 250ms", "12.0 tok/s"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("live footer missing %q:\n%s", want, view)
+		}
+	}
+	close(ch)
+}
+
+func TestParseChatSSEThinkingMultilineAndSecret(t *testing.T) {
+	const secret = "sk-pnp-SECRETVALUE"
+	body := strings.Join([]string{
+		`data: {"choices":[{"delta":`,
+		`data: {"content":"ab"}}]}`,
+		"",
+		`data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}`,
+		"",
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}`,
+		"",
+		`data: {"choices":[{"delta":{"content":[{"type":"text","text":"yo"},{"type":"thinking","thinking":"zz"}]}}]}`,
+		"",
+		`data: {"error":{"message":"bad ` + secret + `"}}`,
+		"",
+	}, "\n")
+	ch := make(chan ChatDelta, 8)
+	parseChatSSE(context.Background(), strings.NewReader(body), ch)
+	close(ch)
+
+	var got []ChatDelta
+	for delta := range ch {
+		got = append(got, delta)
+	}
+	if len(got) != 5 {
+		t.Fatalf("deltas = %#v", got)
+	}
+	if got[0].Content != "ab" {
+		t.Fatalf("joined content = %#v", got[0])
+	}
+	if got[1].Reasoning != "hmm" || got[1].Content != "" {
+		t.Fatalf("thinking = %#v", got[1])
+	}
+	if got[2].Usage == nil || got[2].Usage.PromptTokens != 4 || got[2].Usage.CompletionTokens != 1 || got[2].Usage.TotalTokens != 5 {
+		t.Fatalf("nested usage = %#v", got[2].Usage)
+	}
+	if got[3].Content != "yo" || got[3].Reasoning != "zz" {
+		t.Fatalf("parts = %#v", got[3])
+	}
+	if got[4].Err == nil || strings.Contains(got[4].Err.Error(), secret) || !strings.Contains(got[4].Err.Error(), "error frame") {
+		t.Fatalf("error frame = %v", got[4].Err)
+	}
+}
+
+type chatRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f chatRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestChatHTTPStreamerScrubsTransportSecret(t *testing.T) {
+	const secret = "sk-pnp-SECRETVALUE"
+	client := &http.Client{Transport: chatRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("Get \"http://user:" + secret + "@127.0.0.1/v1/chat/completions\": dial failed")
+	})}
+	streamer := &ChatHTTPStreamer{Endpoint: "http://127.0.0.1:8081", APIKey: secret, Client: client}
+	_, err := streamer.Stream(context.Background(), ChatRequest{Model: "m"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "user:") {
+		t.Fatalf("error leaked secret: %v", err)
+	}
+	if !strings.Contains(err.Error(), "request failed") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestChatParentCancelQuits(t *testing.T) {
+	m := NewChatModel(ChatConfig{Streamer: &fakeChatStreamer{}})
+	if m.Init() != nil {
+		t.Fatal("background context started a waiter")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.SetContext(ctx)
+	cmd := m.Init()
+	if cmd == nil {
+		t.Fatal("cancellable context did not start a waiter")
+	}
+	cancel()
+	next := updateChat(t, m, cmd())
+	if next == nil {
+		t.Fatal("parent cancel did not quit")
+	}
+	if _, ok := next().(tea.QuitMsg); !ok {
+		t.Fatalf("quit message = %T", next())
+	}
+}
+
+func TestRunChatRequiresTTY(t *testing.T) {
+	if Interactive(false, os.Stdin, os.Stdout) {
+		t.Skip("a real terminal is attached")
+	}
+	err := RunChat(context.Background(), ChatConfig{Streamer: &fakeChatStreamer{}})
+	if err == nil || !strings.Contains(err.Error(), "interactive terminal required") {
+		t.Fatalf("RunChat = %v", err)
+	}
+}
+
+func TestRenderChatMarkdownCodeIndentAndOrderedList(t *testing.T) {
+	src := "1. first item\n\n```\n    indented\n```\n\n**very bold** words"
+	joined := chatPlain(strings.Join(renderChatMarkdown(src, 40, NewTheme(false)), "\n"))
+	for _, want := range []string{"1. first item", "    indented", "very bold words"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("markdown missing %q:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "**") || strings.Contains(joined, "```") {
+		t.Fatalf("markdown left a marker:\n%s", joined)
+	}
+	wrapped := chatPlain(strings.Join(renderChatMarkdown("**bold words**", 6, NewTheme(true)), "\n"))
+	if strings.Contains(wrapped, "**") || !strings.Contains(wrapped, "bold") || !strings.Contains(wrapped, "words") {
+		t.Fatalf("wrapped bold = %q", wrapped)
 	}
 }
