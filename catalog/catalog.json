@@ -3,9 +3,9 @@
   "models": [
     {"id": "orcarouter/Qwen4-35B-A3B-abliterated-GGUF", "role": "chat"},
     {"id": "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "role": "chat"},
-    {"id": "Qwen3.8-27B-abliterated", "role": "chat"},
-    {"id": "Gemma-4-26B-A4B-abliterated", "role": "chat"},
-    {"id": "Qwen3.5-9B-abliterated", "role": "chat"},
+    {"id": "prithivMLmods/Qwen3.8-27B-abliterated-GGUF", "role": "chat"},
+    {"id": "mradermacher/Gemma-4-26B-A4B-Abliterated-GGUF", "role": "chat"},
+    {"id": "Abiray/Qwen3.5-9B-abliterated-GGUF", "role": "chat"},
     {"id": "Qwen/Qwen3-Embedding-0.6B-GGUF", "role": "embedding", "quantization": "Q8_0"}
   ]
 }
