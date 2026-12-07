@@ -29,9 +29,14 @@ func New() *cobra.Command {
 	root.PersistentFlags().BoolVar(&a.json, "json", false, "emit JSON")
 	root.PersistentFlags().BoolVar(&a.offline, "offline", false, "avoid catalog network refresh")
 	root.PersistentFlags().StringVar(&a.endpoint, "endpoint", "http://127.0.0.1:8081", "proxy URL")
-	root.PersistentFlags().StringVar(&a.key, "key", os.Getenv("PNP_API_KEY"), "API key (or PNP_API_KEY)")
+	root.PersistentFlags().StringVar(&a.key, "key", "", "API key (or PNP_API_KEY)")
 	root.PersistentFlags().StringVar(&a.dataDir, "data-dir", "", "override data directory")
 	root.PersistentFlags().StringVar(&a.socket, "socket", "", "control socket path")
+	root.PersistentPreRun = func(*cobra.Command, []string) {
+		if a.key == "" {
+			a.key = os.Getenv("PNP_API_KEY")
+		}
+	}
 	root.RunE = func(c *cobra.Command, args []string) error {
 		if !tui.Interactive(a.json, os.Stdin, os.Stdout) {
 			return c.Help()
@@ -57,6 +62,9 @@ func New() *cobra.Command {
 	}
 	a.registerKeys(root)
 	a.registerProxy(root)
+	a.registerTop(root)
+	a.registerInfra(root)
+	a.registerSolve(root)
 	a.registerObserve(root)
 	a.registerInteract(root)
 	a.registerModels(root)
