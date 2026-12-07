@@ -42,6 +42,10 @@ func TestProxyCLIEndToEnd(t *testing.T) {
 		}
 	}))
 	defer server.Close()
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer bad.Close()
 	temp := t.TempDir()
 	binary := filepath.Join(temp, "pnp")
 	build := exec.Command("go", "build", "-o", binary, ".")
@@ -75,7 +79,7 @@ func TestProxyCLIEndToEnd(t *testing.T) {
 	}
 	addr := listener.Addr().String()
 	listener.Close()
-	cmd := exec.Command(binary, "--data-dir", temp, "proxy", "--listen", addr, "--upstream", server.URL)
+	cmd := exec.Command(binary, "--data-dir", temp, "proxy", "--listen", addr, "--upstream", bad.URL, "--upstream", server.URL)
 	var output bytes.Buffer
 	cmd.Stdout = &output
 	cmd.Stderr = &output
@@ -120,7 +124,21 @@ func TestProxyCLIEndToEnd(t *testing.T) {
 	if n := post(creds.Secret); n != 429 {
 		t.Fatalf("rate limit %d", n)
 	}
+	var limited struct {
+		Secret string `json:"secret"`
+	}
+	if e = json.Unmarshal(run("key", "create", "--name", "tpm", "--tpm", "1"), &limited); e != nil {
+		t.Fatal(e)
+	}
+	if n := post(limited.Secret); n != 429 {
+		t.Fatalf("token limit %d", n)
+	}
 	stats := run("stats")
+	for _, field := range []string{"p50_ms", "p95_ms", "p99_ms"} {
+		if !bytes.Contains(stats, []byte(field)) {
+			t.Fatalf("telemetry missing %s", field)
+		}
+	}
 	if bytes.Contains(stats, []byte(creds.Secret)) {
 		t.Fatal("secret in telemetry")
 	}
