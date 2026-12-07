@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/IMisbahk/plug-and-play/internal/keys"
 	"github.com/spf13/cobra"
@@ -68,6 +69,18 @@ func (a *app) registerKeys(root *cobra.Command) {
 		}
 		defer s.Close()
 		v, e := s.ListKeys(c.Context())
+		if e != nil {
+			return e
+		}
+		return a.output(c, v)
+	}})
+	k.AddCommand(&cobra.Command{Use: "usage ID", Short: "Show current month usage", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
+		s, e := a.store()
+		if e != nil {
+			return e
+		}
+		defer s.Close()
+		v, e := s.UsageForMonth(c.Context(), args[0], time.Now())
 		if e != nil {
 			return e
 		}

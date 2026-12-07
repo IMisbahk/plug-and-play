@@ -28,6 +28,25 @@ func (a *app) registerModels(root *cobra.Command) {
 		}
 		return a.output(c, v.Catalog)
 	}})
+	m.AddCommand(&cobra.Command{Use: "inspect ID", Short: "Show a curated model", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
+		p, e := a.dir()
+		if e != nil {
+			return e
+		}
+		s, e := catalog.NewSyncer(catalog.SyncOptions{CachePath: filepath.Join(p, "catalog.json"), Offline: a.offline})
+		if e != nil {
+			return e
+		}
+		v, e := s.Sync(c.Context())
+		if e != nil {
+			return e
+		}
+		model, ok := v.Catalog.Model(args[0])
+		if !ok {
+			return fmt.Errorf("model not found")
+		}
+		return a.output(c, model)
+	}})
 	var limit int
 	search := &cobra.Command{Use: "search QUERY", Short: "Search Hugging Face GGUF repositories", Args: cobra.ExactArgs(1), RunE: func(c *cobra.Command, args []string) error {
 		if a.offline {

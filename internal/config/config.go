@@ -16,6 +16,7 @@ type Config struct {
 	Model          string `json:"model,omitempty"`
 	HFToken        string `json:"hf_token,omitempty"`
 	InternalAPIKey string `json:"internal_api_key,omitempty"`
+	WebUIAPIKey    string `json:"webui_api_key,omitempty"`
 }
 
 // Paths identifies the XDG locations used by pnp.

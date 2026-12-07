@@ -12,6 +12,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/IMisbahk/plug-and-play/internal/config"
 	"github.com/IMisbahk/plug-and-play/internal/tui"
 	"github.com/spf13/cobra"
@@ -37,6 +38,13 @@ func New() *cobra.Command {
 			a.key = os.Getenv("PNP_API_KEY")
 		}
 	}
+	defaultHelp := root.HelpFunc()
+	root.SetHelpFunc(func(c *cobra.Command, args []string) {
+		if tui.Interactive(a.json, os.Stdin, os.Stdout) {
+			fmt.Fprintln(c.OutOrStdout(), lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#875FFF")).Render("Plug-and-Play"))
+		}
+		defaultHelp(c, args)
+	})
 	root.RunE = func(c *cobra.Command, args []string) error {
 		if !tui.Interactive(a.json, os.Stdin, os.Stdout) {
 			return c.Help()
@@ -65,6 +73,7 @@ func New() *cobra.Command {
 	a.registerTop(root)
 	a.registerInfra(root)
 	a.registerSolve(root)
+	a.registerLifecycle(root)
 	a.registerObserve(root)
 	a.registerInteract(root)
 	a.registerModels(root)
