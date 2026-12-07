@@ -7,9 +7,24 @@
 // chunk instead of starting over. Chunk bytes are synced before the state file
 // claims they are durable. Once every chunk is present the partial file is
 // streamed through SHA-256 and compared with the expected LFS oid before an
-// atomic rename into its final path. Known quantization tokens below IQ4_XS
-// are refused. Disk pre-flight counts allocated blocks, so a sparse partial
-// file still requires free space for the bytes that remain.
+// atomic rename into its final path. Chat quantization tokens below IQ4_XS,
+// and any unknown quantization, are refused before the network is used.
+// An explicit embedding role may use a known quantization below that floor.
+// Disk pre-flight counts allocated blocks, so a sparse partial file still
+// requires free space for the bytes that remain.
+//
+// DownloadAll fetches separate shard files concurrently, bounded by
+// Options.ShardConcurrency. Each file keeps its own partial, state sidecar,
+// and progress snapshots. Results stay in source order.
+//
+// CLI wiring (Wave 4): pass every shard of one model in catalog order and
+// read Results[i] as Sources[i]. Set Source.Role to RoleEmbedding only for an
+// explicit embedding selection; the default is chat and fails closed. Repeat
+// Quant and Role on resume. OnProgress may run concurrently; key snapshots by
+// Snapshot.Path, which is the local destination and never a URL or token.
+// Options.Concurrency is the Range worker count inside one file.
+// Options.ShardConcurrency is the number of files in flight (default
+// DefaultShardConcurrency).
 //
 // Secrets are never persisted or logged. HF_TOKEN is only sent to Hugging Face
 // hosts (and explicitly allow-listed hosts used by tests), and errors redact URL
@@ -34,16 +49,20 @@ import (
 )
 
 const (
-	defaultConcurrency  = 4
-	maxConcurrency      = 32
-	defaultChunkSize    = 8 << 20
-	defaultMaxRetries   = 3
-	defaultRetryBackoff = 500 * time.Millisecond
-	defaultProbeTimeout = 20 * time.Second
-	defaultUserAgent    = "pnp-downloader/1"
-	stateVersion        = 1
-	maxChunks           = 1 << 16
-	readBufferSize      = 128 << 10
+	defaultConcurrency = 4
+	// DefaultShardConcurrency is how many files DownloadAll fetches at once
+	// when Options.ShardConcurrency is not positive. The CLI can surface a
+	// higher value, but New clamps both knobs to maxConcurrency.
+	DefaultShardConcurrency = 4
+	maxConcurrency          = 32
+	defaultChunkSize        = 8 << 20
+	defaultMaxRetries       = 3
+	defaultRetryBackoff     = 500 * time.Millisecond
+	defaultProbeTimeout     = 20 * time.Second
+	defaultUserAgent        = "pnp-downloader/1"
+	stateVersion            = 1
+	maxChunks               = 1 << 16
+	readBufferSize          = 128 << 10
 )
 
 // ErrUnauthorized indicates an HTTP 401 or 403 response.
@@ -67,6 +86,11 @@ var ErrRangeUnsupported = errors.New("download: server does not support range re
 // regular file (for example, a directory or device).
 var ErrDestinationNotRegular = errors.New("download: destination is not a regular file")
 
+// ErrDuplicateDestination indicates DownloadAll was given two sources that
+// resolve to the same local path. They are refused before any transfer so
+// concurrent shards cannot share a partial file.
+var ErrDuplicateDestination = errors.New("download: duplicate destination")
+
 // Source describes one file to download. Size and SHA256 are optional: Size is
 // discovered with a HEAD/Range probe when zero, and SHA256 verification is
 // skipped when empty.
@@ -75,10 +99,15 @@ type Source struct {
 	Path   string `json:"path"`
 	Size   int64  `json:"size,omitempty"`
 	SHA256 string `json:"sha256,omitempty"`
-	// Quant is an optional quantization name such as IQ4_XS. When it is set,
-	// or when the file name contains a known token, values below IQ4_XS are
-	// refused. Shard names that omit the quant rely on this field.
+	// Quant is the catalog quantization name, such as IQ4_XS. Shard file names
+	// that omit the token must set it. An unknown name is refused for every
+	// role. Chat names below IQ4_XS are refused. RoleEmbedding may name a
+	// known quantization below the floor.
 	Quant string `json:"quant,omitempty"`
+	// Role is RoleChat, RoleEmbedding, or empty (chat). The CLI must set
+	// RoleEmbedding only when the user or the catalog explicitly selects an
+	// embedding model, and must send the same value on every resume.
+	Role string `json:"role,omitempty"`
 }
 
 // RemoteFile is the metadata Download needs from a catalog entry or a
@@ -92,19 +121,31 @@ type RemoteFile interface {
 	Quantization() string
 }
 
+// fileWithRole is optional. Adapters that know the catalog role can expose
+// Role() without a new required method on RemoteFile. The CLI should
+// implement it for embedding models; chat adapters can omit it.
+type fileWithRole interface {
+	Role() string
+}
+
 // SourceFrom builds a Source from a RemoteFile. A nil interface is rejected.
-// A typed nil pointer still panics; callers must pass a real value.
+// A typed nil pointer still panics; callers must pass a real value. When file
+// also implements Role() string, that role is copied onto Source.
 func SourceFrom(file RemoteFile) (Source, error) {
 	if file == nil {
 		return Source{}, errors.New("download: missing remote file")
 	}
-	return Source{
+	src := Source{
 		URL:    file.DownloadURL(),
 		Path:   file.LocalPath(),
 		Size:   file.SizeBytes(),
 		SHA256: file.ContentSHA256(),
 		Quant:  file.Quantization(),
-	}, nil
+	}
+	if withRole, ok := file.(fileWithRole); ok {
+		src.Role = withRole.Role()
+	}
+	return src, nil
 }
 
 // Options configures a Downloader. Zero values select safe defaults.
@@ -117,8 +158,15 @@ type Options struct {
 	// TokenHosts adds explicit hosts (exact match or dot-suffixed subdomains)
 	// that are allowed to receive Token. Loopback hosts are always allowed.
 	TokenHosts []string
-	// Concurrency is the number of parallel Range workers (default 4).
+	// Concurrency is the number of parallel Range workers inside one file
+	// (default 4, clamped to 32).
 	Concurrency int
+	// ShardConcurrency is how many files DownloadAll fetches at once
+	// (default DefaultShardConcurrency, clamped to 32). One means the files
+	// still start in order, and a failure still cancels files that have not
+	// finished. The CLI should leave this at the default unless an operator
+	// flag overrides it.
+	ShardConcurrency int
 	// ChunkSize is the byte range per worker (default 8 MiB).
 	ChunkSize int64
 	// MaxRetries is the retry count per chunk for transient failures. Zero
@@ -130,8 +178,9 @@ type Options struct {
 	ProbeTimeout time.Duration
 	// UserAgent identifies pnp to model hosts.
 	UserAgent string
-	// OnProgress receives throttled snapshots. It may be called concurrently
-	// with the download and must return quickly.
+	// OnProgress receives throttled snapshots. Download and DownloadAll may
+	// call it concurrently, including once per in-flight shard. Snapshot.Path
+	// is the local destination. The callback must return quickly.
 	OnProgress func(Snapshot)
 	// Now is injectable for deterministic tests (default time.Now).
 	Now func() time.Time
@@ -177,6 +226,12 @@ func New(opts Options) *Downloader {
 	}
 	if opts.Concurrency > maxConcurrency {
 		opts.Concurrency = maxConcurrency
+	}
+	if opts.ShardConcurrency <= 0 {
+		opts.ShardConcurrency = DefaultShardConcurrency
+	}
+	if opts.ShardConcurrency > maxConcurrency {
+		opts.ShardConcurrency = maxConcurrency
 	}
 	if opts.ChunkSize <= 0 {
 		opts.ChunkSize = defaultChunkSize
@@ -303,18 +358,112 @@ func (d *Downloader) Download(ctx context.Context, src Source) (Result, error) {
 	}, nil
 }
 
-// DownloadAll downloads Sources sequentially. Partial results are returned
-// alongside the first error.
+// DownloadAll downloads every source with bounded concurrency. results[i]
+// always corresponds to sources[i], including when a later shard finishes
+// first. On failure the returned error is the lowest-index real failure.
+// Sibling transfers are cancelled; a context cancellation caused by that
+// sibling is not reported in place of the original error. A cancelled parent
+// context is returned when it is the only failure. Duplicate destination
+// paths return ErrDuplicateDestination and a nil result slice before any
+// transfer starts.
 func (d *Downloader) DownloadAll(ctx context.Context, sources []Source) ([]Result, error) {
-	results := make([]Result, 0, len(sources))
-	for i, src := range sources {
-		res, err := d.Download(ctx, src)
-		results = append(results, res)
-		if err != nil {
-			return results, fmt.Errorf("download: file %d of %d (%s): %w", i+1, len(sources), filepath.Base(src.Path), err)
-		}
+	if len(sources) == 0 {
+		return []Result{}, nil
+	}
+	sources = append([]Source(nil), sources...)
+	if err := duplicateDestinations(sources); err != nil {
+		return nil, err
+	}
+	results := make([]Result, len(sources))
+	errs := make([]error, len(sources))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	limit := d.opts.ShardConcurrency
+	if limit > len(sources) {
+		limit = len(sources)
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	sem := make(chan struct{}, limit)
+	var wg sync.WaitGroup
+	for i := range sources {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[i].Path = sources[i].Path
+				errs[i] = ctx.Err()
+				return
+			}
+			if err := ctx.Err(); err != nil {
+				results[i].Path = sources[i].Path
+				errs[i] = err
+				return
+			}
+			res, err := d.Download(ctx, sources[i])
+			if res.Path == "" {
+				res.Path = sources[i].Path
+			}
+			results[i] = res
+			if err != nil {
+				errs[i] = err
+				cancel()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if err := firstSourceError(sources, errs); err != nil {
+		return results, err
 	}
 	return results, nil
+}
+
+func duplicateDestinations(sources []Source) error {
+	seen := make(map[string]struct{}, len(sources))
+	for _, src := range sources {
+		key := filepath.Clean(src.Path)
+		if key == "" || key == "." {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			return fmt.Errorf("download: duplicate destination %s: %w", filepath.Base(src.Path), ErrDuplicateDestination)
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
+func firstSourceError(sources []Source, errs []error) error {
+	fallback := -1
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		if isContextStop(err) {
+			if fallback < 0 {
+				fallback = i
+			}
+			continue
+		}
+		return sourceError(i, sources[i], err, len(sources))
+	}
+	if fallback >= 0 {
+		return sourceError(fallback, sources[fallback], errs[fallback], len(sources))
+	}
+	return nil
+}
+
+func isContextStop(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func sourceError(i int, src Source, err error, n int) error {
+	return fmt.Errorf("download: file %d of %d (%s): %w", i+1, n, filepath.Base(src.Path), err)
 }
 
 func validateSource(src Source) error {
@@ -331,7 +480,7 @@ func validateSource(src Source) error {
 	if want := normalizeSHA256(src.SHA256); want != "" && !isSHA256Hex(want) {
 		return fmt.Errorf("download: %s: %w", filepath.Base(src.Path), ErrInvalidChecksum)
 	}
-	if err := enforceQuantFloor(src.Quant, src.Path, src.URL); err != nil {
+	if err := enforceQuantFloor(src.Quant, src.Path, src.URL, src.Role); err != nil {
 		return err
 	}
 	return nil
@@ -1147,6 +1296,7 @@ func (r *run) report(force bool) {
 	}
 	r.lastReport = now
 	snap := r.tracker.SnapshotAt(now)
+	snap.Path = r.src.Path
 	r.progressMu.Unlock()
 	r.d.opts.OnProgress(snap)
 }

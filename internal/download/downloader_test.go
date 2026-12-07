@@ -29,21 +29,26 @@ func TestMain(m *testing.M) {
 }
 
 type origin struct {
-	mu         sync.Mutex
-	base       string
-	client     *http.Client
-	bodies     map[string][]byte
-	etag       string
-	mode       string
-	status     int
-	pathStatus map[string]int
-	failOn     bool
-	failAt     int64
-	failOnce   bool
-	cutOnce    bool
-	ranges     []int64
-	auths      []string
-	hits       map[string]int
+	mu          sync.Mutex
+	base        string
+	client      *http.Client
+	bodies      map[string][]byte
+	etag        string
+	mode        string
+	status      int
+	pathStatus  map[string]int
+	failOn      bool
+	failAt      int64
+	failOnce    bool
+	cutOnce     bool
+	hold        chan struct{}
+	holdLimited bool
+	holdAt      int64
+	active      map[string]int
+	maxActive   int
+	ranges      []int64
+	auths       []string
+	hits        map[string]int
 }
 
 func newOrigin(t *testing.T, bodies map[string][]byte) *origin {
@@ -87,6 +92,8 @@ func (o *origin) resetLog() {
 	o.ranges = nil
 	o.auths = nil
 	o.hits = map[string]int{}
+	o.active = map[string]int{}
+	o.maxActive = 0
 }
 
 func (o *origin) snapshot() (ranges []int64, hits map[string]int, auths []string) {
@@ -170,6 +177,15 @@ func (o *origin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chunk := body[start : end+1]
+	if release := o.beginRange(r.URL.Path, start); release != nil {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			o.endRange(r.URL.Path)
+			return
+		}
+		defer o.endRange(r.URL.Path)
+	}
 	if cutOnce && len(chunk) > 1 {
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(body)))
 		w.Header().Set("Content-Length", strconv.Itoa(len(chunk)))
@@ -181,6 +197,45 @@ func (o *origin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.Itoa(len(chunk)))
 	w.WriteHeader(http.StatusPartialContent)
 	_, _ = w.Write(chunk)
+}
+
+func (o *origin) beginRange(path string, start int64) <-chan struct{} {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.hold == nil {
+		return nil
+	}
+	if o.holdLimited && start < o.holdAt {
+		return nil
+	}
+	if o.active == nil {
+		o.active = map[string]int{}
+	}
+	o.active[path]++
+	if distinct := len(o.active); distinct > o.maxActive {
+		o.maxActive = distinct
+	}
+	return o.hold
+}
+
+func (o *origin) endRange(path string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.active == nil {
+		return
+	}
+	n := o.active[path]
+	if n <= 1 {
+		delete(o.active, path)
+		return
+	}
+	o.active[path] = n - 1
+}
+
+func (o *origin) peakActive() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.maxActive
 }
 
 func parseTestRange(h string, size int64) (int64, int64, error) {
@@ -657,31 +712,361 @@ func TestDownloadQ4KMAndPlainName(t *testing.T) {
 	}
 }
 
-func TestDownloadAllStopsOnFirstError(t *testing.T) {
-	body := patterned(16)
+func TestDownloadAllOverlappingShards(t *testing.T) {
+	body := patterned(32)
+	files := []string{"/one-Q8_0.gguf", "/two-Q8_0.gguf", "/three-Q8_0.gguf"}
+	bodies := map[string][]byte{}
+	for _, file := range files {
+		bodies[file] = body
+	}
+	o := newOrigin(t, bodies)
+	hold := make(chan struct{})
+	o.configure(func(o *origin) { o.hold = hold })
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(hold) }) }
+	defer release()
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if o.peakActive() >= len(files) {
+				release()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	dir := t.TempDir()
+	sources := make([]Source, len(files))
+	var mu sync.Mutex
+	var snaps []Snapshot
+	for i, file := range files {
+		sources[i] = Source{
+			URL:    o.base + file + "?token=" + testToken,
+			Path:   filepath.Join(dir, filepath.Base(file)),
+			SHA256: shaHex(body),
+		}
+	}
+	results, err := o.downloader(t, Options{
+		ChunkSize:        8,
+		Concurrency:      2,
+		ShardConcurrency: len(files),
+		OnProgress: func(snap Snapshot) {
+			mu.Lock()
+			snaps = append(snaps, snap)
+			mu.Unlock()
+		},
+	}).DownloadAll(testContext(t), sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.peakActive() != len(files) {
+		t.Fatalf("overlapping shard paths = %d, want %d", o.peakActive(), len(files))
+	}
+	if len(results) != len(sources) {
+		t.Fatalf("results = %+v", results)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	seenPaths := map[string]int{}
+	for _, snap := range snaps {
+		seenPaths[snap.Path]++
+		encoded, encErr := json.Marshal(snap)
+		if encErr != nil {
+			t.Fatal(encErr)
+		}
+		assertNoToken(t, string(encoded))
+		assertNoToken(t, snap.String())
+		if snap.Path != "" && !strings.Contains(snap.String(), filepath.Base(snap.Path)) {
+			t.Fatalf("progress %q missing %s", snap.String(), snap.Path)
+		}
+	}
+	for i, src := range sources {
+		if results[i].Path != src.Path || results[i].Skipped || results[i].Size != int64(len(body)) {
+			t.Fatalf("result[%d] = %+v", i, results[i])
+		}
+		got, readErr := os.ReadFile(src.Path)
+		if readErr != nil || !bytes.Equal(got, body) {
+			t.Fatalf("shard %s bytes err=%v", src.Path, readErr)
+		}
+		if seenPaths[src.Path] == 0 {
+			t.Fatalf("no progress for %s", src.Path)
+		}
+		if _, statErr := os.Stat(statePath(src.Path)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("state remains for %s", src.Path)
+		}
+	}
+}
+
+func TestDownloadAllBoundsShardConcurrency(t *testing.T) {
+	body := patterned(32)
+	files := []string{"/a-Q8_0.gguf", "/b-Q8_0.gguf", "/c-Q8_0.gguf", "/d-Q8_0.gguf"}
+	bodies := map[string][]byte{}
+	for _, file := range files {
+		bodies[file] = body
+	}
+	o := newOrigin(t, bodies)
+	hold := make(chan struct{})
+	o.configure(func(o *origin) { o.hold = hold })
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(hold) }) }
+	defer release()
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if o.peakActive() >= 2 {
+				time.Sleep(100 * time.Millisecond)
+				release()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	dir := t.TempDir()
+	sources := make([]Source, len(files))
+	for i, file := range files {
+		sources[i] = Source{URL: o.base + file, Path: filepath.Join(dir, filepath.Base(file)), SHA256: shaHex(body)}
+	}
+	results, err := o.downloader(t, Options{
+		ChunkSize:        8,
+		Concurrency:      2,
+		ShardConcurrency: 2,
+	}).DownloadAll(testContext(t), sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.peakActive() != 2 {
+		t.Fatalf("peak shard overlap = %d, want 2", o.peakActive())
+	}
+	if len(results) != len(sources) {
+		t.Fatalf("len(results) = %d", len(results))
+	}
+	for i, src := range sources {
+		if results[i].Path != src.Path {
+			t.Fatalf("result order[%d] = %s, want %s", i, results[i].Path, src.Path)
+		}
+	}
+}
+
+func TestDownloadAllCancelsSiblingsAndKeepsErrorOrder(t *testing.T) {
+	body := patterned(32)
 	o := newOrigin(t, map[string][]byte{
 		"/one-Q8_0.gguf":   body,
 		"/two-Q8_0.gguf":   body,
 		"/three-Q8_0.gguf": body,
 	})
+	hold := make(chan struct{})
 	o.configure(func(o *origin) {
+		o.hold = hold
 		o.pathStatus = map[string]int{"/two-Q8_0.gguf": http.StatusNotFound}
 	})
 	dir := t.TempDir()
-	results, err := o.downloader(t, Options{}).DownloadAll(testContext(t), []Source{
-		{URL: o.base + "/one-Q8_0.gguf", Path: filepath.Join(dir, "one-Q8_0.gguf"), SHA256: shaHex(body)},
-		{URL: o.base + "/two-Q8_0.gguf", Path: filepath.Join(dir, "two-Q8_0.gguf"), SHA256: shaHex(body)},
-		{URL: o.base + "/three-Q8_0.gguf", Path: filepath.Join(dir, "three-Q8_0.gguf"), SHA256: shaHex(body)},
+	results, err := o.downloader(t, Options{
+		ChunkSize:        8,
+		Concurrency:      1,
+		ShardConcurrency: 3,
+		MaxRetries:       -1,
+	}).DownloadAll(testContext(t), []Source{
+		{URL: o.base + "/one-Q8_0.gguf?token=" + testToken, Path: filepath.Join(dir, "one-Q8_0.gguf"), SHA256: shaHex(body)},
+		{URL: o.base + "/two-Q8_0.gguf?token=" + testToken, Path: filepath.Join(dir, "two-Q8_0.gguf"), SHA256: shaHex(body)},
+		{URL: o.base + "/three-Q8_0.gguf?token=" + testToken, Path: filepath.Join(dir, "three-Q8_0.gguf"), SHA256: shaHex(body)},
 	})
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("error = %v", err)
 	}
-	if len(results) != 2 {
+	assertNoToken(t, err.Error())
+	if !strings.Contains(err.Error(), "file 2 of 3 (two-Q8_0.gguf)") {
+		t.Fatalf("error = %v", err)
+	}
+	if len(results) != 3 {
 		t.Fatalf("results = %+v", results)
 	}
-	_, hits, _ := o.snapshot()
-	if hits["/three-Q8_0.gguf"] != 0 {
-		t.Fatalf("later file was requested: %+v", hits)
+	if results[0].Path != filepath.Join(dir, "one-Q8_0.gguf") || results[1].Path != filepath.Join(dir, "two-Q8_0.gguf") || results[2].Path != filepath.Join(dir, "three-Q8_0.gguf") {
+		t.Fatalf("result paths = %+v", results)
+	}
+	if _, statErr := os.Stat(results[1].Path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("missing shard was published")
+	}
+}
+
+func TestDownloadAllLowestIndexErrorWins(t *testing.T) {
+	body := patterned(8)
+	o := newOrigin(t, map[string][]byte{
+		"/one-Q8_0.gguf": body,
+		"/two-Q8_0.gguf": body,
+	})
+	o.configure(func(o *origin) {
+		o.pathStatus = map[string]int{
+			"/one-Q8_0.gguf": http.StatusInternalServerError,
+			"/two-Q8_0.gguf": http.StatusNotFound,
+		}
+	})
+	dir := t.TempDir()
+	results, err := o.downloader(t, Options{ShardConcurrency: 2, MaxRetries: -1}).DownloadAll(testContext(t), []Source{
+		{URL: o.base + "/one-Q8_0.gguf", Path: filepath.Join(dir, "one-Q8_0.gguf"), Quant: "Q8_0"},
+		{URL: o.base + "/two-Q8_0.gguf", Path: filepath.Join(dir, "two-Q8_0.gguf"), Quant: "Q8_0"},
+	})
+	if err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("error = %v", err)
+	}
+	if !strings.Contains(err.Error(), "file 1 of 2 (one-Q8_0.gguf)") || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("error = %v", err)
+	}
+	if strings.Contains(err.Error(), "file 2 of 2") {
+		t.Fatalf("higher index replaced the first error: %v", err)
+	}
+	if len(results) != 2 || results[0].Path == "" || results[1].Path == "" {
+		t.Fatalf("results = %+v", results)
+	}
+}
+
+func TestDownloadAllResumesEachShard(t *testing.T) {
+	body := patterned(32)
+	o := newOrigin(t, map[string][]byte{
+		"/one-IQ4_XS.gguf": body,
+		"/two-IQ4_XS.gguf": body,
+	})
+	hold := make(chan struct{})
+	o.configure(func(o *origin) {
+		o.hold = hold
+		o.holdLimited = true
+		o.holdAt = 8
+	})
+	dir := t.TempDir()
+	sources := []Source{
+		{URL: o.base + "/one-IQ4_XS.gguf?token=" + testToken, Path: filepath.Join(dir, "one-IQ4_XS.gguf"), Size: int64(len(body)), SHA256: shaHex(body), Quant: "IQ4_XS"},
+		{URL: o.base + "/two-IQ4_XS.gguf?token=" + testToken, Path: filepath.Join(dir, "two-IQ4_XS.gguf"), Size: int64(len(body)), SHA256: shaHex(body), Quant: "IQ4_XS"},
+	}
+	ctx, cancel := context.WithCancel(testContext(t))
+	defer cancel()
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if o.peakActive() >= 2 {
+				cancel()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+	}()
+	dl := o.downloader(t, Options{ChunkSize: 8, Concurrency: 1, ShardConcurrency: 2, MaxRetries: -1})
+	_, err := dl.DownloadAll(ctx, sources)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v", err)
+	}
+	assertNoToken(t, err.Error())
+	for _, src := range sources {
+		stateBytes, readErr := os.ReadFile(statePath(src.Path))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		assertNoToken(t, string(stateBytes))
+		info, statErr := os.Stat(statePath(src.Path))
+		if statErr != nil {
+			t.Fatal(statErr)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("state mode = %o", info.Mode().Perm())
+		}
+		var st state
+		if unmarshalErr := json.Unmarshal(stateBytes, &st); unmarshalErr != nil {
+			t.Fatal(unmarshalErr)
+		}
+		if len(st.Chunks) != 4 || !st.Chunks[0] || st.Chunks[1] || strings.Contains(st.URL, testToken) {
+			t.Fatalf("state = %+v", st)
+		}
+	}
+	o.configure(func(o *origin) {
+		o.hold = nil
+		o.holdLimited = false
+	})
+	o.resetLog()
+	results, err := dl.DownloadAll(testContext(t), sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resumed int64
+	for i, src := range sources {
+		resumed += results[i].ResumedBytes
+		got, readErr := os.ReadFile(src.Path)
+		if readErr != nil || !bytes.Equal(got, body) {
+			t.Fatalf("resumed %s err=%v", src.Path, readErr)
+		}
+		if _, statErr := os.Stat(statePath(src.Path)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("state remains for %s", src.Path)
+		}
+	}
+	if resumed < 8 {
+		t.Fatalf("resumed bytes = %d", resumed)
+	}
+	ranges, _, _ := o.snapshot()
+	if countStart(ranges, 0) != 0 || countStart(ranges, 8) < 2 {
+		t.Fatalf("resume ranges = %v", ranges)
+	}
+}
+
+func TestDownloadAllRejectsDuplicatePaths(t *testing.T) {
+	empty, err := New(Options{ShardConcurrency: 100}).DownloadAll(testContext(t), nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty = %#v %v", empty, err)
+	}
+	if got := New(Options{}).opts.ShardConcurrency; got != DefaultShardConcurrency {
+		t.Fatalf("default shard concurrency = %d", got)
+	}
+	if got := New(Options{ShardConcurrency: 100, Concurrency: 100}).opts.ShardConcurrency; got != maxConcurrency {
+		t.Fatalf("clamped shard concurrency = %d", got)
+	}
+	body := patterned(8)
+	const file = "/model-Q8_0.gguf"
+	o := newOrigin(t, map[string][]byte{file: body})
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "model-Q8_0.gguf")
+	_, err = o.downloader(t, Options{}).DownloadAll(testContext(t), []Source{
+		{URL: o.base + file, Path: dest, Quant: "Q8_0"},
+		{URL: o.base + file, Path: filepath.Join(dir, "..", filepath.Base(dir), "model-Q8_0.gguf"), Quant: "Q8_0"},
+	})
+	if !errors.Is(err, ErrDuplicateDestination) {
+		t.Fatalf("error = %v", err)
+	}
+	if _, hits, _ := o.snapshot(); len(hits) != 0 {
+		t.Fatalf("duplicate destination contacted origin: %+v", hits)
+	}
+}
+
+func TestDownloadEmbeddingBelowFloorAndUnknownChat(t *testing.T) {
+	body := []byte("embed")
+	o := newOrigin(t, map[string][]byte{
+		"/embed-Q4_0.gguf": body,
+		"/model.gguf":      body,
+	})
+	dir := t.TempDir()
+	_, err := o.downloader(t, Options{}).Download(testContext(t), Source{
+		URL: o.base + "/model.gguf", Path: filepath.Join(dir, "model.gguf"), Size: int64(len(body)),
+	})
+	if !errors.Is(err, ErrUnknownQuant) {
+		t.Fatalf("unknown chat error = %v", err)
+	}
+	if _, hits, _ := o.snapshot(); len(hits) != 0 {
+		t.Fatal("unknown chat contacted origin")
+	}
+	res, err := o.downloader(t, Options{}).Download(testContext(t), Source{
+		URL:    o.base + "/embed-Q4_0.gguf",
+		Path:   filepath.Join(dir, "embed-Q4_0.gguf"),
+		Role:   RoleEmbedding,
+		Quant:  "Q4_0",
+		SHA256: shaHex(body),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Size != int64(len(body)) {
+		t.Fatalf("embedding result = %+v", res)
+	}
+	_, err = o.downloader(t, Options{}).Download(testContext(t), Source{
+		URL: o.base + "/embed-Q4_0.gguf", Path: filepath.Join(dir, "chat-Q4_0.gguf"), Quant: "Q4_0",
+	})
+	if !errors.Is(err, ErrQuantBelowFloor) {
+		t.Fatalf("chat below floor = %v", err)
 	}
 }
 
@@ -1005,18 +1390,27 @@ func TestNeedBytesAndSourceFrom(t *testing.T) {
 		size:  9,
 		sha:   strings.Repeat("ab", 32),
 		quant: "Q8_0",
+		role:  RoleEmbedding,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if src.Size != 9 || src.Quant != "Q8_0" || src.SHA256 == "" {
+	if src.Size != 9 || src.Quant != "Q8_0" || src.SHA256 == "" || src.Role != RoleEmbedding {
 		t.Fatalf("source = %+v", src)
+	}
+	plain, err := SourceFrom(remoteStub{
+		url:   "https://huggingface.co/org/repo/resolve/main/model-Q8_0.gguf",
+		path:  filepath.Join(t.TempDir(), "model-Q8_0.gguf"),
+		quant: "Q8_0",
+	})
+	if err != nil || plain.Role != "" {
+		t.Fatalf("chat source = %+v %v", plain, err)
 	}
 }
 
 type remoteStub struct {
-	url, path, sha, quant string
-	size                  int64
+	url, path, sha, quant, role string
+	size                        int64
 }
 
 func (r remoteStub) DownloadURL() string   { return r.url }
@@ -1024,6 +1418,7 @@ func (r remoteStub) LocalPath() string     { return r.path }
 func (r remoteStub) SizeBytes() int64      { return r.size }
 func (r remoteStub) ContentSHA256() string { return r.sha }
 func (r remoteStub) Quantization() string  { return r.quant }
+func (r remoteStub) Role() string          { return r.role }
 
 func TestTokenAllowed(t *testing.T) {
 	d := New(Options{Token: "t", TokenHosts: []string{"Models.Internal"}})

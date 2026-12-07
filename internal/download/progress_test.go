@@ -142,6 +142,15 @@ func TestSnapshotStringIsANSIFree(t *testing.T) {
 	if !strings.Contains(s, "%") || !strings.Contains(s, "ETA") {
 		t.Fatalf("snapshot missing fields: %q", s)
 	}
+	named := tr.SnapshotAt(start.Add(time.Second))
+	named.Path = "/var/models/model-Q8_0.gguf"
+	text := named.String()
+	if !strings.Contains(text, "model-Q8_0.gguf") {
+		t.Fatalf("snapshot missing file name: %q", text)
+	}
+	if strings.Contains(text, "token=") || strings.Contains(text, "hf_") {
+		t.Fatalf("snapshot leaked a secret: %q", text)
+	}
 }
 
 func TestFormatBytes(t *testing.T) {

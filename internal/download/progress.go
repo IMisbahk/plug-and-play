@@ -2,14 +2,19 @@ package download
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
 )
 
-// Snapshot is an immutable view of download progress. It is safe to serialize
-// as JSON and contains no URLs, tokens, or other secrets.
+// Snapshot is an immutable view of one file's download progress. It is safe
+// to serialize as JSON and contains no URLs, tokens, or other secrets.
+// DownloadAll identifies the file with Path so concurrent shard callbacks
+// stay attributable. The CLI should render filepath.Base(Path) and must not
+// treat Path as a remote URL.
 type Snapshot struct {
+	Path        string        `json:"path,omitempty"`
 	Bytes       int64         `json:"bytes"`
 	Total       int64         `json:"total"`
 	Percent     float64       `json:"percent"`
@@ -151,6 +156,9 @@ func (s Snapshot) String() string {
 		fmt.Fprintf(&b, "  ETA 0s")
 	} else {
 		fmt.Fprintf(&b, "  ETA --")
+	}
+	if base := filepath.Base(s.Path); base != "." && base != string(filepath.Separator) && base != "" {
+		fmt.Fprintf(&b, "  %s", base)
 	}
 	return b.String()
 }

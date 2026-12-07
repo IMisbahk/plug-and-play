@@ -8,58 +8,97 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/IMisbahk/plug-and-play/internal/catalog"
 )
 
-// QuantFloor is the minimum quantization token this downloader will fetch.
-const QuantFloor = "IQ4_XS"
+// QuantFloor is the minimum chat quantization token this downloader will fetch.
+// The name and rank come from the catalog so the two packages cannot drift.
+const QuantFloor = string(catalog.QuantIQ4XS)
 
-// ErrQuantBelowFloor means a known quantization token is below IQ4_XS.
+// RoleChat applies the IQ4_XS floor. An empty Source.Role means chat.
+const RoleChat = string(catalog.RoleChat)
+
+// RoleEmbedding is the explicit exemption from the intelligence floor.
+// The CLI must set it only for a catalog embedding model or an explicit
+// user choice. A file name that contains "embed" is still chat.
+const RoleEmbedding = string(catalog.RoleEmbedding)
+
+// ErrQuantBelowFloor means a known chat quantization token is below IQ4_XS.
 var ErrQuantBelowFloor = errors.New("download: quantization below IQ4_XS floor")
 
-// ErrUnknownQuant means Source.Quant was set and is not a known token.
+// ErrUnknownQuant means a chat or embedding source has no known quantization,
+// or Source.Quant was set to a name the catalog does not define.
 var ErrUnknownQuant = errors.New("download: unknown quantization")
 
-// quantFloorRank is the rank of IQ4_XS. Ranks match the catalog contract.
-// This package does not import catalog; both are written in the same wave.
-const quantFloorRank = 400
+// ErrInvalidRole means Source.Role is neither chat nor embedding.
+var ErrInvalidRole = errors.New("download: invalid role")
 
-// quantRanks mirrors the catalog quality order. IQ4_XS is the floor.
-// Q4_K and Q4_K_S sit below it; Q4_K_M and Q8_0 sit above it.
-var quantRanks = map[string]int{
-	"IQ1_S":    80,
-	"IQ1_M":    82,
-	"IQ2_XXS":  90,
-	"IQ2_XS":   92,
-	"IQ2_S":    95,
-	"IQ2_M":    97,
-	"Q2_K":     100,
-	"Q2_K_S":   101,
-	"IQ3_XS":   107,
-	"IQ3_XXS":  108,
-	"Q3_K_S":   110,
-	"Q3_K_M":   112,
-	"IQ3_S":    113,
-	"IQ3_M":    113,
-	"Q3_K_L":   114,
-	"Q4_0":     380,
-	"Q4_0_4_4": 381,
-	"Q4_0_4_8": 382,
-	"Q4_0_8_8": 382,
-	"Q4_1":     385,
-	"Q4_K_S":   390,
-	"Q4_K":     395,
-	"IQ4_XS":   400,
-	"IQ4_NL":   410,
-	"Q4_K_M":   440,
-	"Q5_0":     460,
-	"Q5_1":     465,
-	"Q5_K_S":   480,
-	"Q5_K_M":   500,
-	"Q6_K":     550,
-	"Q8_0":     700,
-	"F16":      800,
-	"BF16":     800,
-	"F32":      900,
+// quantFloorRank is the catalog rank of IQ4_XS.
+var quantFloorRank = func() int {
+	rank, ok := catalog.QuantIQ4XS.Rank()
+	if !ok {
+		panic("download: catalog IQ4_XS rank missing")
+	}
+	return rank
+}()
+
+// quantRanks is every catalog quantization and its quality rank. Floor checks
+// use this table so a token the catalog knows cannot pass as "unknown" here.
+var quantRanks = mustCatalogRanks(
+	catalog.QuantF32,
+	catalog.QuantF16,
+	catalog.QuantBF16,
+	catalog.QuantQ8_0,
+	catalog.QuantQ6_K,
+	catalog.QuantQ5_K_M,
+	catalog.QuantQ5_K_S,
+	catalog.QuantQ5_1,
+	catalog.QuantQ5_0,
+	catalog.QuantQ4_K_M,
+	catalog.QuantQ4_K,
+	catalog.QuantQ4_K_S,
+	catalog.QuantQ4_1,
+	catalog.QuantQ4_0,
+	catalog.QuantIQ4_XS,
+	catalog.QuantIQ4_NL,
+	catalog.QuantNVFP4,
+	catalog.QuantMXFP4,
+	catalog.QuantQ3_K_L,
+	catalog.QuantQ3_K_M,
+	catalog.QuantQ3_K_S,
+	catalog.QuantIQ3_M,
+	catalog.QuantIQ3_S,
+	catalog.QuantIQ3_XS,
+	catalog.QuantIQ3_XXS,
+	catalog.QuantQ2_K,
+	catalog.QuantQ2_K_S,
+	catalog.QuantIQ2_M,
+	catalog.QuantIQ2_S,
+	catalog.QuantIQ2_XS,
+	catalog.QuantIQ2_XXS,
+	catalog.QuantIQ1_M,
+	catalog.QuantIQ1_S,
+	catalog.QuantQ1_0,
+	catalog.QuantQ2_0,
+	catalog.QuantTQ1_0,
+	catalog.QuantTQ2_0,
+	catalog.QuantF8E4M3,
+	catalog.QuantQ4_0_4_4,
+	catalog.QuantQ4_0_4_8,
+	catalog.QuantQ4_0_8_8,
+)
+
+func mustCatalogRanks(qs ...catalog.Quant) map[string]int {
+	ranks := make(map[string]int, len(qs))
+	for _, q := range qs {
+		rank, ok := q.Rank()
+		if !ok || string(q) == "" {
+			panic("download: catalog quantization missing rank: " + q)
+		}
+		ranks[string(q)] = rank
+	}
+	return ranks
 }
 
 var quantNames = func() []string {
@@ -81,31 +120,66 @@ type quantHit struct {
 	rank int
 }
 
-// enforceQuantFloor rejects an explicit token, destination file name, or URL
-// file name that contains a known quant below IQ4_XS. Names with no known
-// token are allowed so index-only shard files can pass when Quant is set by
-// the caller. The repository id is not scanned: a high quant file may live in
-// a repo whose name mentions an older quant.
-func enforceQuantFloor(quant, filePath, rawURL string) error {
+// enforceQuantFloor rejects an unknown quantization for every role. Chat
+// sources also reject any known token below IQ4_XS, whether it was passed in
+// Quant or found in the destination or URL file name. RoleEmbedding keeps a
+// known quantization that sits below the floor. The repository id is not
+// scanned: a high quant file may live in a repo whose name mentions an older
+// quant. Shard files that omit the token must set Source.Quant.
+func enforceQuantFloor(quant, filePath, rawURL, role string) error {
 	base := filepath.Base(filePath)
 	if base == "." || base == string(filepath.Separator) {
 		base = filePath
 	}
-	if q := strings.TrimSpace(quant); q != "" {
-		hits := quantTokens(q)
-		if len(hits) == 0 {
-			return fmt.Errorf("download: %s: %w", base, ErrUnknownQuant)
-		}
-		if name, ok := firstBelow(hits); ok {
-			return belowFloorError(base, name)
-		}
+	embedding, err := embeddingRole(role)
+	if err != nil {
+		return fmt.Errorf("download: %s: %w", base, err)
 	}
-	for _, text := range []string{filepath.Base(filePath), urlFileName(rawURL)} {
-		if name, ok := firstBelow(quantTokens(text)); ok {
-			return belowFloorError(base, name)
-		}
+	explicit, hasExplicit, err := explicitQuant(quant)
+	if err != nil {
+		return fmt.Errorf("download: %s: %w", base, err)
+	}
+	if hasExplicit && !embedding && explicit.rank < quantFloorRank {
+		return belowFloorError(base, explicit.name)
+	}
+	pathHits := quantTokens(filepath.Base(filePath))
+	urlHits := quantTokens(urlFileName(rawURL))
+	if !hasExplicit && len(pathHits)+len(urlHits) == 0 {
+		return fmt.Errorf("download: %s: %w", base, ErrUnknownQuant)
+	}
+	if embedding {
+		return nil
+	}
+	if name, ok := firstBelow(pathHits); ok {
+		return belowFloorError(base, name)
+	}
+	if name, ok := firstBelow(urlHits); ok {
+		return belowFloorError(base, name)
 	}
 	return nil
+}
+
+func embeddingRole(role string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "", RoleChat:
+		return false, nil
+	case RoleEmbedding:
+		return true, nil
+	default:
+		return false, ErrInvalidRole
+	}
+}
+
+func explicitQuant(quant string) (quantHit, bool, error) {
+	name := strings.ToUpper(strings.TrimSpace(quant))
+	if name == "" {
+		return quantHit{}, false, nil
+	}
+	rank, ok := quantRanks[name]
+	if !ok {
+		return quantHit{}, false, ErrUnknownQuant
+	}
+	return quantHit{name: name, rank: rank}, true, nil
 }
 
 func belowFloorError(base, name string) error {
@@ -143,21 +217,27 @@ func quantTokens(text string) []quantHit {
 	return hits
 }
 
-// quantBoundary treats '_' as part of the token. Q4_K therefore does not match
-// inside Q4_K_M, and Q4_K_MX stays an unknown name rather than a Q4_K file.
+// quantBoundary matches catalog.ParseQuant. '_' continues a quant token, so
+// Q4_K does not match inside Q4_K_M or Q4_K_MX, while model_Q4_K_M still does.
 func quantBoundary(s string, pos, n int) bool {
-	if pos > 0 && isQuantIdent(s[pos-1]) {
+	if pos > 0 && isAlphaNum(s[pos-1]) {
 		return false
 	}
 	end := pos + n
-	if end < len(s) && isQuantIdent(s[end]) {
+	if end > len(s) {
+		return false
+	}
+	if end < len(s) && isAlphaNum(s[end]) {
+		return false
+	}
+	if end < len(s) && s[end] == '_' && end+1 < len(s) && isAlphaNum(s[end+1]) {
 		return false
 	}
 	return true
 }
 
-func isQuantIdent(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+func isAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 func urlFileName(raw string) string {
