@@ -3,6 +3,7 @@ package solver
 import (
 	"fmt"
 	"math"
+	"math/bits"
 )
 
 // KVBytes returns the exact q8_0 bytes for K and V caches across all layers.
@@ -25,7 +26,14 @@ func KVBytes(contextTokens, layers, kvHeads, headDim int) uint64 {
 	if !ok {
 		return math.MaxUint64
 	}
-	blocks := (elements + Q8_0BlockElements - 1) / Q8_0BlockElements
+	// Rounding up to a q8_0 block is (elements + 31) / 32. The padding add
+	// wraps when the element count is within 31 of MaxUint64, which would
+	// report an empty cache instead of an impossible one.
+	padded, ok := addUint(elements, Q8_0BlockElements-1)
+	if !ok {
+		return math.MaxUint64
+	}
+	blocks := padded / Q8_0BlockElements
 	perTensor, ok := mulUint(blocks, Q8_0BlockBytes)
 	if !ok {
 		return math.MaxUint64
@@ -51,6 +59,41 @@ func mulUint(a, b uint64) (uint64, bool) {
 	return a * b, true
 }
 
+func addUint(a, b uint64) (uint64, bool) {
+	if a > math.MaxUint64-b {
+		return 0, false
+	}
+	return a + b, true
+}
+
+func sumUint(values []uint64) (uint64, bool) {
+	var sum uint64
+	for _, value := range values {
+		next, ok := addUint(sum, value)
+		if !ok {
+			return 0, false
+		}
+		sum = next
+	}
+	return sum, true
+}
+
+// mulDivFloor returns floor(a * b / denom) without wrapping the product.
+func mulDivFloor(a, b, denom uint64) (uint64, bool) {
+	if denom == 0 {
+		return 0, false
+	}
+	if a == 0 || b == 0 {
+		return 0, true
+	}
+	hi, lo := bits.Mul64(a, b)
+	if hi >= denom {
+		return 0, false
+	}
+	quotient, _ := bits.Div64(hi, lo, denom)
+	return quotient, true
+}
+
 // KVBytesForLayers is KVBytes for an explicit layer subset.
 func KVBytesForLayers(contextTokens, layers, kvHeads, headDim int) uint64 {
 	return KVBytes(contextTokens, layers, kvHeads, headDim)
@@ -58,7 +101,8 @@ func KVBytesForLayers(contextTokens, layers, kvHeads, headDim int) uint64 {
 
 // NgramBytes estimates host memory for the n-gram lookup table. Each context
 // token contributes one key/draft entry: int32 token ids plus map overhead,
-// inflated by a 10/7 load factor.
+// inflated by a 10/7 load factor. Overflow returns MaxUint64 so placement
+// fails closed instead of reserving a wrapped table.
 func NgramBytes(contextTokens int, cfg NgramConfig) uint64 {
 	if !cfg.Enabled || contextTokens <= 0 {
 		return 0
@@ -70,9 +114,32 @@ func NgramBytes(contextTokens int, cfg NgramConfig) uint64 {
 	if draft <= 0 {
 		draft = 48
 	}
-	entry := uint64(32 + 4*(lookup+draft))
-	total := uint64(contextTokens) * entry * 10 / 7
-	return roundUp(total, 64)
+	tokenWidth, ok := addUint(uint64(lookup), uint64(draft))
+	if !ok {
+		return math.MaxUint64
+	}
+	scaled, ok := mulUint(tokenWidth, 4)
+	if !ok {
+		return math.MaxUint64
+	}
+	entry, ok := addUint(32, scaled)
+	if !ok {
+		return math.MaxUint64
+	}
+	total, ok := mulUint(uint64(contextTokens), entry)
+	if !ok {
+		return math.MaxUint64
+	}
+	total, ok = mulUint(total, 10)
+	if !ok {
+		return math.MaxUint64
+	}
+	total /= 7
+	aligned, ok := roundUp(total, 64)
+	if !ok {
+		return math.MaxUint64
+	}
+	return aligned
 }
 
 // RuntimeOverheadBytes is the device-side graph and compute buffer reserve.
@@ -170,6 +237,7 @@ func (b budget) hostRoom(gpuUsed, hostBase uint64) uint64 {
 }
 
 func computeBudget(hw Hardware, opts Options) (budget, error) {
+	hw = normalizeHardware(hw)
 	if err := hw.Validate(); err != nil {
 		return budget{}, err
 	}
@@ -197,25 +265,51 @@ func computeBudget(hw Hardware, opts Options) (budget, error) {
 		if d.VRAMBytes <= reserve {
 			continue
 		}
-		usable := uint64(float64(d.VRAMBytes-reserve) * opts.SafetyFactor)
+		usable, usableOK := usableVRAM(d.VRAMBytes-reserve, opts.SafetyFactor)
+		if !usableOK {
+			return budget{}, capacityOverflow()
+		}
 		caps[i] = usable
-		sum += usable
+		next, addOK := addUint(sum, usable)
+		if !addOK {
+			return budget{}, capacityOverflow()
+		}
+		sum = next
 	}
 	if sum == 0 && b.unified {
-		share := uint64(float64(b.system)*opts.SafetyFactor) / uint64(len(devices))
+		systemCap, systemOK := usableVRAM(b.system, opts.SafetyFactor)
+		if !systemOK {
+			return budget{}, capacityOverflow()
+		}
+		share := systemCap / uint64(len(devices))
 		for i := range caps {
 			caps[i] = share
 		}
-		sum = share * uint64(len(devices))
+		next, mulOK := mulUint(share, uint64(len(devices)))
+		if !mulOK {
+			return budget{}, capacityOverflow()
+		}
+		sum = next
 	}
 	if b.unified {
-		limit := uint64(float64(b.system) * opts.SafetyFactor)
+		limit, limitOK := usableVRAM(b.system, opts.SafetyFactor)
+		if !limitOK {
+			return budget{}, capacityOverflow()
+		}
 		if sum > limit && sum > 0 {
 			scale := float64(limit) / float64(sum)
 			sum = 0
 			for i := range caps {
-				caps[i] = uint64(float64(caps[i]) * scale)
-				sum += caps[i]
+				scaled, scaledOK := scaleVRAM(caps[i], scale)
+				if !scaledOK {
+					return budget{}, capacityOverflow()
+				}
+				caps[i] = scaled
+				next, addOK := addUint(sum, scaled)
+				if !addOK {
+					return budget{}, capacityOverflow()
+				}
+				sum = next
 			}
 		}
 	}
@@ -229,11 +323,8 @@ func tensorSplit(caps []uint64) []float64 {
 	if len(caps) <= 1 {
 		return nil
 	}
-	var total uint64
-	for _, c := range caps {
-		total += c
-	}
-	if total == 0 {
+	total, ok := sumUint(caps)
+	if !ok || total == 0 {
 		return nil
 	}
 	out := make([]float64, len(caps))
@@ -255,19 +346,23 @@ func distribute(total uint64, caps []uint64) []uint64 {
 	if total == 0 || len(caps) == 0 {
 		return nil
 	}
-	var capSum uint64
-	for _, c := range caps {
-		capSum += c
-	}
-	if capSum == 0 {
+	capSum, ok := sumUint(caps)
+	if !ok || capSum == 0 {
 		return nil
 	}
 	out := make([]uint64, len(caps))
 	var used uint64
 	for i := 0; i < len(caps)-1; i++ {
-		share := total * caps[i] / capSum
+		share, shareOK := mulDivFloor(total, caps[i], capSum)
+		if !shareOK {
+			return nil
+		}
+		next, addOK := addUint(used, share)
+		if !addOK || next > total {
+			return nil
+		}
 		out[i] = share
-		used += share
+		used = next
 	}
 	out[len(caps)-1] = total - used
 	return out
@@ -294,11 +389,112 @@ func alignDown(n, align uint64) uint64 {
 	return n / align * align
 }
 
-func roundUp(n, align uint64) uint64 {
+func roundUp(n, align uint64) (uint64, bool) {
 	if align == 0 || n%align == 0 {
-		return n
+		return n, true
 	}
-	return n + align - n%align
+	return addUint(n, align-n%align)
+}
+
+func usableVRAM(bytes uint64, safety float64) (uint64, bool) {
+	if bytes == 0 || safety == 0 {
+		return 0, true
+	}
+	return scaleVRAM(bytes, safety)
+}
+
+func scaleVRAM(bytes uint64, factor float64) (uint64, bool) {
+	if bytes == 0 || factor == 0 {
+		return 0, true
+	}
+	scaled := float64(bytes) * factor
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled < 0 || scaled >= float64(math.MaxUint64) {
+		return 0, false
+	}
+	return uint64(scaled), true
+}
+
+func capacityOverflow() error {
+	return &FitError{Detail: "GPU capacity overflowed"}
+}
+
+// selectGPUDevices keeps a single llama.cpp backend pool. CUDA, ROCm, Metal,
+// and Vulkan do not share address space, so their VRAM must not be added.
+// The largest pool wins. Equal sizes prefer CUDA, then Metal, ROCm, then
+// Vulkan, matching the hardware inventory. CPU devices are not a GPU pool.
+func selectGPUDevices(devices []Device) (selected []Device, mixed bool) {
+	pools := make([]gpuPool, 0, len(devices))
+	index := make(map[Backend]int, len(devices))
+	for _, device := range devices {
+		backend := device.Backend
+		if backend == "" {
+			backend = BackendCPU
+		}
+		if backend == BackendCPU {
+			continue
+		}
+		slot, ok := index[backend]
+		if !ok {
+			index[backend] = len(pools)
+			pools = append(pools, gpuPool{backend: backend})
+			slot = len(pools) - 1
+		}
+		pools[slot].devices = append(pools[slot].devices, device)
+		if pools[slot].overflowed {
+			continue
+		}
+		next, addOK := addUint(pools[slot].bytes, device.VRAMBytes)
+		if !addOK {
+			pools[slot].overflowed = true
+			pools[slot].bytes = math.MaxUint64
+			continue
+		}
+		pools[slot].bytes = next
+	}
+	if len(pools) == 0 {
+		return nil, false
+	}
+	best := 0
+	for i := 1; i < len(pools); i++ {
+		if poolLarger(pools[i], pools[best]) {
+			best = i
+		}
+	}
+	return pools[best].devices, len(pools) > 1
+}
+
+type gpuPool struct {
+	backend    Backend
+	devices    []Device
+	bytes      uint64
+	overflowed bool
+}
+
+func poolLarger(candidate, best gpuPool) bool {
+	if candidate.overflowed != best.overflowed {
+		return candidate.overflowed
+	}
+	if candidate.bytes != best.bytes {
+		return candidate.bytes > best.bytes
+	}
+	return backendRank(candidate.backend) > backendRank(best.backend)
+}
+
+func backendRank(backend Backend) int {
+	switch backend {
+	case BackendCUDA:
+		return 5
+	case BackendMetal:
+		return 4
+	case BackendROCm:
+		return 3
+	case BackendVulkan:
+		return 2
+	case BackendCPU:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func threadCount(hw Hardware) int {

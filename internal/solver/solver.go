@@ -79,7 +79,7 @@ func solveOnce(model ModelSpec, hw Hardware, opts Options, kind placementKind) (
 
 	b, err := computeBudget(hw, opts)
 	if err != nil {
-		return Plan{}, err
+		return Plan{}, annotateModel(model.ID, err)
 	}
 	weights, err := model.WeightBytes()
 	if err != nil {
@@ -135,6 +135,12 @@ func solveOnce(model ModelSpec, hw Hardware, opts Options, kind placementKind) (
 	ngram := uint64(0)
 	if opts.Ngram.Enabled {
 		ngram = NgramBytes(opts.ContextTokens, opts.Ngram)
+		if ngram == math.MaxUint64 {
+			return Plan{}, &FitError{
+				ModelID: model.ID,
+				Detail:  "n-gram table size overflowed",
+			}
+		}
 	}
 	requestedCache := uint64(0)
 	if opts.CacheRAMMiB >= 0 {
@@ -145,6 +151,14 @@ func solveOnce(model ModelSpec, hw Hardware, opts Options, kind placementKind) (
 	choices := []embedChoice{{}}
 	if embedder != nil {
 		choices = embedChoices(embedder, opts)
+		for _, choice := range choices {
+			if choice.kv == math.MaxUint64 {
+				return Plan{}, &FitError{
+					ModelID: model.ID,
+					Detail:  "embedder KV cache size overflowed",
+				}
+			}
+		}
 	}
 
 	var best Plan
@@ -262,6 +276,10 @@ func solveOnce(model ModelSpec, hw Hardware, opts Options, kind placementKind) (
 				if hw.UnifiedMemory {
 					hostBudget = b.system
 				}
+				perDevice := distribute(gpuUsed, b.perDevice)
+				if gpuUsed > 0 && perDevice == nil {
+					continue
+				}
 				plan := Plan{
 					ModelID:       model.ID,
 					ModelPath:     model.ModelPath,
@@ -298,7 +316,7 @@ func solveOnce(model ModelSpec, hw Hardware, opts Options, kind placementKind) (
 						HostBytes:            hostUsed,
 						GPUBudgetBytes:       b.gpu,
 						HostBudgetBytes:      hostBudget,
-						PerDeviceGPUBytes:    distribute(gpuUsed, b.perDevice),
+						PerDeviceGPUBytes:    perDevice,
 					},
 					Embedder: cloneEmbedder(choice.plan),
 				}
@@ -438,12 +456,28 @@ func cloneEmbedder(plan *EmbedderPlan) *EmbedderPlan {
 }
 
 func normalizeHardware(hw Hardware) Hardware {
-	for _, device := range hw.Devices {
+	selected, mixed := selectGPUDevices(hw.Devices)
+	hw.Devices = selected
+	// A dropped backend must not leave the machine looking unified, or a
+	// discrete pool would be charged against another device's shared RAM.
+	if mixed {
+		hw.UnifiedMemory = false
+	}
+	for _, device := range selected {
 		if device.Unified {
 			hw.UnifiedMemory = true
+			break
 		}
 	}
 	return hw
+}
+
+func annotateModel(modelID string, err error) error {
+	var fit *FitError
+	if errors.As(err, &fit) && fit.ModelID == "" {
+		fit.ModelID = modelID
+	}
+	return err
 }
 
 func validateOptions(opts Options) error {

@@ -1,6 +1,10 @@
 package solver
 
-import "testing"
+import (
+	"errors"
+	"math"
+	"testing"
+)
 
 func TestKVBytesExact(t *testing.T) {
 	// 32 tokens * 1 head * 32 dims = 1024 elements = 32 q8_0 blocks.
@@ -32,6 +36,11 @@ func TestKVBytesOverflowFailsClosed(t *testing.T) {
 	if got != ^uint64(0) {
 		t.Fatalf("overflow KVBytes = %d, want max uint64", got)
 	}
+	// MaxInt * 2 fits in uint64 (2^64-2). Adding the 31-element q8_0 pad wraps.
+	padded := KVBytes(math.MaxInt, 1, 1, 2)
+	if padded != math.MaxUint64 {
+		t.Fatalf("block-pad overflow KVBytes = %d, want max uint64", padded)
+	}
 }
 
 func TestNgramBytes(t *testing.T) {
@@ -46,6 +55,54 @@ func TestNgramBytes(t *testing.T) {
 	}
 	if NgramBytes(4096, cfg) == 0 {
 		t.Fatal("enabled n-gram table should consume host memory")
+	}
+	// 71 * 272 * 10 / 7 = 27588, then pad to the next 64-byte boundary.
+	if got, want := NgramBytes(71, cfg), uint64(27648); got != want {
+		t.Fatalf("NgramBytes padded = %d, want %d", got, want)
+	}
+}
+
+func TestNgramBytesOverflowFailsClosed(t *testing.T) {
+	wide := NgramConfig{Enabled: true, LookupN: math.MaxInt, DraftM: math.MaxInt}
+	if got := NgramBytes(1, wide); got != math.MaxUint64 {
+		t.Fatalf("wide n-gram entry = %d, want max uint64", got)
+	}
+	cfg := NgramConfig{Enabled: true, LookupN: 12, DraftM: 48}
+	if got := NgramBytes(math.MaxInt, cfg); got != math.MaxUint64 {
+		t.Fatalf("long n-gram table = %d, want max uint64", got)
+	}
+	if _, ok := roundUp(math.MaxUint64-32, 64); ok {
+		t.Fatal("roundUp accepted a padding sum that wraps")
+	}
+}
+
+func TestDistributeOverflowFailsClosed(t *testing.T) {
+	if distribute(math.MaxUint64, []uint64{math.MaxUint64, math.MaxUint64}) != nil {
+		t.Fatal("distribute pooled a capacity sum that wraps")
+	}
+	// Naive total * cap wraps; the quotient still has to be exact.
+	got := distribute(math.MaxUint64, []uint64{math.MaxUint64 - 10, 10})
+	if len(got) != 2 || got[0] != math.MaxUint64-10 || got[1] != 10 {
+		t.Fatalf("distribute = %v", got)
+	}
+	even := distribute(1000, []uint64{1, 1, 2})
+	if len(even) != 3 || even[0]+even[1]+even[2] != 1000 {
+		t.Fatalf("distribute total = %v", even)
+	}
+}
+
+func TestGPUCapacityOverflowFailsClosed(t *testing.T) {
+	hw := Hardware{
+		Devices: []Device{
+			{Backend: BackendCUDA, VRAMBytes: math.MaxUint64},
+			{Backend: BackendCUDA, VRAMBytes: math.MaxUint64},
+		},
+		HostRAMBytes: gib(32),
+		CPUCores:     4,
+	}
+	_, err := computeBudget(hw, tightOptions())
+	if !errors.Is(err, ErrInsufficientHardware) {
+		t.Fatalf("error = %v, want insufficient hardware", err)
 	}
 }
 
