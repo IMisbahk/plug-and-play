@@ -4,6 +4,14 @@
 // Secrets are generated as sk-pnp-<base64url> and are never persisted: the
 // store keeps only a SHA-256 hash and a short display prefix. Callers should
 // treat Credential.Secret as write-once data and must not log it.
+//
+// Monthly budget admission is per request. Allow and Authorize set
+// Decision.Reservation when they hold budget. Manager.Reconcile and
+// Manager.Release settle that ReservationID only: an unknown or already settled
+// ID is a no-op, a Reconcile error leaves the hold in place, and neither call
+// affects any other in-flight request. Manager.RecordUsage appends the ledger
+// and does not settle holds. Release returns the monthly estimate and does not
+// refund RPM or TPM. Store.RecordUsage is the ledger write and is unchanged.
 package keys
 
 import (

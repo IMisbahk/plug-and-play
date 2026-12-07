@@ -10,6 +10,20 @@ import (
 // recommended integration surface for the proxy and control plane: every
 // mutation refreshes the cache, and every authorization is lock-free on the hot
 // path.
+//
+// Budget integration:
+//
+//	key, decision, err := manager.Authorize(ctx, token, estimatedTokens)
+//	reservationID := decision.Reservation.ID // empty when no monthly hold
+//	err = manager.Reconcile(ctx, reservationID, Usage{Requests: 1, PromptTokens: in, CompletionTokens: out})
+//	err = manager.Release(reservationID) // cancellation, before usage is persisted
+//
+// Reconcile and Release take a ReservationID, not a key ID. They settle that
+// hold only, including when a newer request completes before an older one.
+// An unknown or already settled ID is a no-op and does not change any other
+// hold. If Reconcile returns an error, that hold is unchanged. RecordUsage
+// appends the ledger and does not settle a hold. Release does not refund RPM
+// or TPM. Adapters map a proxy reservation with ReservationID(proxyID).
 type Manager struct {
 	store   *Store
 	auth    *Authenticator
@@ -60,16 +74,25 @@ func (m *Manager) Allow(ctx context.Context, key Key, estimatedTokens int64) (De
 	return m.limiter.Allow(ctx, key, estimatedTokens, m.store.Now())
 }
 
-// RecordUsage persists a completed request's usage and reconciles the oldest
-// monthly reservation for that key. Pass the same Key previously returned by
-// Authenticate so its budget is visible. Call Release if the request is
-// abandoned before any usage exists.
+// RecordUsage persists usage for key and folds it into the in-memory month
+// total when the key has a monthly budget. It does not settle a hold. Use
+// Reconcile to attach actual tokens to the request that reserved them.
 func (m *Manager) RecordUsage(ctx context.Context, key Key, usage Usage) error {
 	return m.limiter.RecordUsage(ctx, key, m.store.Now(), usage)
 }
 
-// Release drops the oldest in-flight monthly reservation for keyID.
-func (m *Manager) Release(keyID string) { m.limiter.Release(keyID) }
+// Reconcile persists usage and replaces the monthly hold named by id with the
+// actual token count. id is Decision.Reservation.ID from Authorize or Allow.
+// The ledger timestamp is the manager clock. An unknown or already settled ID
+// is a successful no-op. A persistence error leaves the hold in place.
+func (m *Manager) Reconcile(ctx context.Context, id ReservationID, usage Usage) error {
+	return m.limiter.Reconcile(ctx, id, m.store.Now(), usage)
+}
+
+// Release drops the monthly hold named by id and records nothing. id is
+// Decision.Reservation.ID, not a key ID. An unknown or already settled ID is
+// a successful no-op. RPM and TPM are not refunded.
+func (m *Manager) Release(id ReservationID) error { return m.limiter.Release(id) }
 
 // CreateKey mints a key and refreshes the authentication cache. If the refresh
 // fails the cache is invalidated (fail closed).

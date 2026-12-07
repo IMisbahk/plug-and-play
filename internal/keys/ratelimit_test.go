@@ -112,14 +112,14 @@ func TestMonthlyBudgetReservationsAndReconcile(t *testing.T) {
 	ctx := context.Background()
 
 	first, err := lim.Allow(ctx, key, 80, now)
-	if err != nil || !first.Allowed || first.MonthlyRemaining != 20 {
+	if err != nil || !first.Allowed || first.MonthlyRemaining != 20 || !first.Reservation.Held() || first.Reservation.Estimate != 80 || first.Reservation.KeyID != key.ID {
 		t.Fatalf("first = %+v %v", first, err)
 	}
 	second, err := lim.Allow(ctx, key, 30, now)
-	if err != nil || second.Allowed || second.Reason != LimitBudget || second.MonthlyRemaining != 20 {
+	if err != nil || second.Allowed || second.Reason != LimitBudget || second.MonthlyRemaining != 20 || second.Reservation.Held() {
 		t.Fatalf("second = %+v %v", second, err)
 	}
-	if err := lim.RecordUsage(ctx, key, now, Usage{Requests: 1, TotalTokens: 50}); err != nil {
+	if err := lim.Reconcile(ctx, first.Reservation.ID, now, Usage{Requests: 1, TotalTokens: 50}); err != nil {
 		t.Fatal(err)
 	}
 	third, err := lim.Allow(ctx, key, 50, now)
@@ -164,14 +164,24 @@ func TestReservationTTLAndRelease(t *testing.T) {
 	key := Key{ID: "hold", MonthlyTokenBudget: 100}
 	now := fixedNow()
 	ctx := context.Background()
-	if _, err := lim.Allow(ctx, key, 80, now); err != nil {
-		t.Fatal(err)
+	first, err := lim.Allow(ctx, key, 80, now)
+	if err != nil || !first.Allowed || !first.Reservation.Held() {
+		t.Fatalf("first = %+v %v", first, err)
 	}
 	held, err := lim.Allow(ctx, key, 80, now)
 	if err != nil || held.Allowed {
 		t.Fatalf("held = %+v %v", held, err)
 	}
-	lim.Release(key.ID)
+	if err := lim.Release(ReservationID(key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	stillHeld, err := lim.Allow(ctx, key, 80, now)
+	if err != nil || stillHeld.Allowed {
+		t.Fatalf("key id must not release a hold: %+v %v", stillHeld, err)
+	}
+	if err := lim.Release(first.Reservation.ID); err != nil {
+		t.Fatal(err)
+	}
 	released, err := lim.Allow(ctx, key, 80, now)
 	if err != nil || !released.Allowed {
 		t.Fatalf("released = %+v %v", released, err)
@@ -321,6 +331,14 @@ func TestDecisionJSONOmitsSecrets(t *testing.T) {
 	if bytes.Contains(encoded, []byte(SecretPrefix)) {
 		t.Fatalf("decision json leaked a secret prefix: %s", encoded)
 	}
+	d.Reservation = Reservation{ID: "rsv_hidden", KeyID: "key_hidden", Estimate: 5}
+	encoded, err = json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(encoded, []byte("rsv_")) || bytes.Contains(encoded, []byte("reservation")) {
+		t.Fatalf("decision json included a reservation: %s", encoded)
+	}
 }
 
 func TestShortRetryIsAtLeastOneMillisecond(t *testing.T) {
@@ -339,5 +357,456 @@ func TestRecordUsageUnknownKey(t *testing.T) {
 	}
 	if errors.Is(err, ErrInvalidUsage) {
 		t.Fatalf("unexpected usage error: %v", err)
+	}
+}
+
+func TestReverseCompletionDoesNotAttachTokensToAnotherRequest(t *testing.T) {
+	store, clock := openTestStore(t)
+	ctx := context.Background()
+	cred := mustCreate(t, store, CreateRequest{Name: "reverse", MonthlyTokenBudget: 100})
+	lim := NewRateLimiter(store, WithLimiterClock(clock.Now))
+	key := cred.Key
+	now := clock.Now()
+
+	older, err := lim.Allow(ctx, key, 60, now)
+	if err != nil || !older.Allowed || !older.Reservation.Held() || older.MonthlyRemaining != 40 {
+		t.Fatalf("older = %+v %v", older, err)
+	}
+	newer, err := lim.Allow(ctx, key, 30, now)
+	if err != nil || !newer.Allowed || !newer.Reservation.Held() || newer.MonthlyRemaining != 10 {
+		t.Fatalf("newer = %+v %v", newer, err)
+	}
+	if older.Reservation.ID == newer.Reservation.ID {
+		t.Fatal("reservations share an id")
+	}
+	if err := lim.Reconcile(ctx, "rsv_missing", now, Usage{Requests: 1, TotalTokens: 40}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lim.Release(""); err != nil {
+		t.Fatal(err)
+	}
+	untouched, err := store.UsageForMonth(ctx, key.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if untouched.TotalTokens != 0 || untouched.Requests != 0 {
+		t.Fatalf("unknown id wrote usage: %+v", untouched)
+	}
+
+	// The newer request finishes first and under its estimate.
+	if err := lim.Reconcile(ctx, newer.Reservation.ID, now, Usage{Requests: 1, TotalTokens: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lim.Reconcile(ctx, newer.Reservation.ID, now, Usage{Requests: 1, TotalTokens: 5}); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := store.UsageForMonth(ctx, key.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.TotalTokens != 5 || usage.Requests != 1 {
+		t.Fatalf("ledger = %+v", usage)
+	}
+	// Oldest-hold reconciliation would drop the 60 estimate and leave the
+	// newer 30 in place: remaining would be at least 65, so 36 would be allowed.
+	bypass, err := lim.Allow(ctx, key, 36, now)
+	if err != nil || bypass.Allowed || bypass.Reason != LimitBudget {
+		t.Fatalf("reverse completion freed the older hold: %+v %v", bypass, err)
+	}
+	fit, err := lim.Allow(ctx, key, 35, now)
+	if err != nil || !fit.Allowed || fit.MonthlyRemaining != 0 {
+		t.Fatalf("fit = %+v %v", fit, err)
+	}
+	if err := lim.Release(older.Reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	// persisted 5 + the 35 hold. Releasing the older id must not drop the 35.
+	still, err := lim.Allow(ctx, key, 61, now)
+	if err != nil || still.Allowed {
+		t.Fatalf("release of the completed id dropped another hold: %+v %v", still, err)
+	}
+}
+
+func TestActualTokensStayOnTheCompletedReservation(t *testing.T) {
+	lim := NewRateLimiter(nil)
+	key := Key{ID: "actual", MonthlyTokenBudget: 100}
+	now := fixedNow()
+	ctx := context.Background()
+	older, err := lim.Allow(ctx, key, 40, now)
+	if err != nil || !older.Allowed {
+		t.Fatalf("older = %+v %v", older, err)
+	}
+	newer, err := lim.Allow(ctx, key, 20, now)
+	if err != nil || !newer.Allowed {
+		t.Fatalf("newer = %+v %v", newer, err)
+	}
+	if err := lim.Reconcile(ctx, newer.Reservation.ID, now, Usage{Requests: 1, TotalTokens: 50}); err != nil {
+		t.Fatal(err)
+	}
+	// 50 actual + the older 40 still held = 90. Dropping the older hold
+	// instead would leave the newer estimate of 20 and 30 tokens free.
+	over, err := lim.Allow(ctx, key, 11, now)
+	if err != nil || over.Allowed || over.Reason != LimitBudget {
+		t.Fatalf("actual charged the wrong hold: %+v %v", over, err)
+	}
+	fit, err := lim.Allow(ctx, key, 10, now)
+	if err != nil || !fit.Allowed || fit.MonthlyRemaining != 0 {
+		t.Fatalf("fit = %+v %v", fit, err)
+	}
+}
+
+func TestReconcileStaleMonthStillChargesActiveHold(t *testing.T) {
+	lim := NewRateLimiter(nil)
+	key := Key{ID: "stale-month", MonthlyTokenBudget: 100}
+	now := fixedNow()
+	ctx := context.Background()
+	older, err := lim.Allow(ctx, key, 60, now)
+	if err != nil || !older.Allowed {
+		t.Fatalf("older = %+v %v", older, err)
+	}
+	newer, err := lim.Allow(ctx, key, 30, now)
+	if err != nil || !newer.Allowed {
+		t.Fatalf("newer = %+v %v", newer, err)
+	}
+	stale := now.AddDate(0, -1, 0)
+	if err := lim.Reconcile(ctx, newer.Reservation.ID, stale, Usage{Requests: 1, TotalTokens: 5}); err != nil {
+		t.Fatal(err)
+	}
+	bypass, err := lim.Allow(ctx, key, 36, now)
+	if err != nil || bypass.Allowed || bypass.Reason != LimitBudget {
+		t.Fatalf("stale timestamp bypassed the active hold: %+v %v", bypass, err)
+	}
+	fit, err := lim.Allow(ctx, key, 35, now)
+	if err != nil || !fit.Allowed {
+		t.Fatalf("fit = %+v %v", fit, err)
+	}
+}
+
+func TestRecordUsageDoesNotSettleHolds(t *testing.T) {
+	lim := NewRateLimiter(nil)
+	key := Key{ID: "ledger-only", MonthlyTokenBudget: 100}
+	now := fixedNow()
+	ctx := context.Background()
+	hold, err := lim.Allow(ctx, key, 80, now)
+	if err != nil || !hold.Allowed || hold.MonthlyRemaining != 20 {
+		t.Fatalf("hold = %+v %v", hold, err)
+	}
+	if err := lim.RecordUsage(ctx, key, now, Usage{Requests: 1, TotalTokens: 10}); err != nil {
+		t.Fatal(err)
+	}
+	// 10 persisted + 80 still reserved. Settling the hold here would leave 90 free.
+	taken, err := lim.Allow(ctx, key, 10, now)
+	if err != nil || !taken.Allowed || taken.MonthlyRemaining != 0 {
+		t.Fatalf("taken = %+v %v", taken, err)
+	}
+	extra, err := lim.Allow(ctx, key, 1, now)
+	if err != nil || extra.Allowed || extra.Reason != LimitBudget {
+		t.Fatalf("record usage released the hold: %+v %v", extra, err)
+	}
+}
+
+func TestCancellationReleasesOnlyNamedReservation(t *testing.T) {
+	lim := NewRateLimiter(nil)
+	key := Key{ID: "cancel", MonthlyTokenBudget: 100}
+	now := fixedNow()
+	ctx := context.Background()
+	older, err := lim.Allow(ctx, key, 60, now)
+	if err != nil || !older.Allowed {
+		t.Fatalf("older = %+v %v", older, err)
+	}
+	newer, err := lim.Allow(ctx, key, 30, now)
+	if err != nil || !newer.Allowed || newer.MonthlyRemaining != 10 {
+		t.Fatalf("newer = %+v %v", newer, err)
+	}
+	if err := lim.Release(newer.Reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := lim.Release(newer.Reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	freed, err := lim.Allow(ctx, key, 40, now)
+	if err != nil || !freed.Allowed || freed.MonthlyRemaining != 0 {
+		t.Fatalf("freed = %+v %v", freed, err)
+	}
+	extra, err := lim.Allow(ctx, key, 1, now)
+	if err != nil || extra.Allowed {
+		t.Fatalf("cancelling the newer request released the older hold: %+v %v", extra, err)
+	}
+	if err := lim.Release(older.Reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The 40-token hold from the follow-up request must remain.
+	after, err := lim.Allow(ctx, key, 60, now)
+	if err != nil || !after.Allowed || after.MonthlyRemaining != 0 {
+		t.Fatalf("after older cancel = %+v %v", after, err)
+	}
+	one, err := lim.Allow(ctx, key, 1, now)
+	if err != nil || one.Allowed {
+		t.Fatalf("second release dropped the follow-up hold: %+v %v", one, err)
+	}
+
+	other := NewRateLimiter(nil)
+	first, err := other.Allow(ctx, key, 60, now)
+	if err != nil || !first.Allowed {
+		t.Fatalf("first = %+v %v", first, err)
+	}
+	second, err := other.Allow(ctx, key, 30, now)
+	if err != nil || !second.Allowed {
+		t.Fatalf("second = %+v %v", second, err)
+	}
+	if err := other.Release(first.Reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	kept, err := other.Allow(ctx, key, 70, now)
+	if err != nil || !kept.Allowed || kept.MonthlyRemaining != 0 {
+		t.Fatalf("cancelling the older request released the newer hold: %+v %v", kept, err)
+	}
+	overflow, err := other.Allow(ctx, key, 1, now)
+	if err != nil || overflow.Allowed {
+		t.Fatalf("older cancel dropped both holds: %+v %v", overflow, err)
+	}
+}
+
+func TestReleaseDoesNotRefundRPMOrTPM(t *testing.T) {
+	now := fixedNow()
+	ctx := context.Background()
+	rpmLim := NewRateLimiter(nil)
+	rpmKey := Key{ID: "rpm-hold", RPM: 1, MonthlyTokenBudget: 100}
+	rpmAllow, err := rpmLim.Allow(ctx, rpmKey, 10, now)
+	if err != nil || !rpmAllow.Allowed {
+		t.Fatalf("rpm allow = %+v %v", rpmAllow, err)
+	}
+	if err := rpmLim.Release(rpmAllow.Reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	rpmDenied, err := rpmLim.Allow(ctx, rpmKey, 0, now)
+	if err != nil || rpmDenied.Allowed || rpmDenied.Reason != LimitRPM {
+		t.Fatalf("rpm refunded = %+v %v", rpmDenied, err)
+	}
+
+	tpmLim := NewRateLimiter(nil)
+	tpmKey := Key{ID: "tpm-hold", TPM: 100, MonthlyTokenBudget: 1000}
+	tpmAllow, err := tpmLim.Allow(ctx, tpmKey, 50, now)
+	if err != nil || !tpmAllow.Allowed || tpmAllow.TPMRemaining != 50 {
+		t.Fatalf("tpm allow = %+v %v", tpmAllow, err)
+	}
+	if err := tpmLim.Release(tpmAllow.Reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	tpmDenied, err := tpmLim.Allow(ctx, tpmKey, 60, now)
+	if err != nil || tpmDenied.Allowed || tpmDenied.Reason != LimitTPM || tpmDenied.TPMRemaining != 50 {
+		t.Fatalf("tpm refunded = %+v %v", tpmDenied, err)
+	}
+}
+
+func TestExpiredReservationReconcileDoesNotBypassBudget(t *testing.T) {
+	lim := NewRateLimiter(nil, WithReservationTTL(time.Minute))
+	key := Key{ID: "ttl-id", MonthlyTokenBudget: 100}
+	now := fixedNow()
+	ctx := context.Background()
+	older, err := lim.Allow(ctx, key, 50, now)
+	if err != nil || !older.Allowed {
+		t.Fatalf("older = %+v %v", older, err)
+	}
+	newer, err := lim.Allow(ctx, key, 40, now.Add(30*time.Second))
+	if err != nil || !newer.Allowed || newer.MonthlyRemaining != 10 {
+		t.Fatalf("newer = %+v %v", newer, err)
+	}
+	probeAt := now.Add(time.Minute)
+	probe, err := lim.Allow(ctx, key, 0, probeAt)
+	if err != nil || !probe.Allowed || probe.MonthlyRemaining != 60 || probe.Reservation.Held() {
+		t.Fatalf("probe = %+v %v", probe, err)
+	}
+	if err := lim.Reconcile(ctx, older.Reservation.ID, probeAt, Usage{Requests: 1, TotalTokens: 50}); err != nil {
+		t.Fatal(err)
+	}
+	// 50 actual for the expired request + 40 still held by the newer request.
+	over, err := lim.Allow(ctx, key, 11, probeAt)
+	if err != nil || over.Allowed || over.Reason != LimitBudget {
+		t.Fatalf("expired reconcile bypassed budget: %+v %v", over, err)
+	}
+	fit, err := lim.Allow(ctx, key, 10, probeAt)
+	if err != nil || !fit.Allowed || fit.MonthlyRemaining != 0 {
+		t.Fatalf("fit = %+v %v", fit, err)
+	}
+	// The newer reservation is still the one that was held.
+	if err := lim.Release(newer.Reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := lim.Allow(ctx, key, 40, probeAt)
+	if err != nil || !restored.Allowed {
+		t.Fatalf("newer hold was already gone: %+v %v", restored, err)
+	}
+}
+
+func TestReconcileErrorLeavesHold(t *testing.T) {
+	store, _ := openTestStore(t)
+	lim := NewRateLimiter(store)
+	key := Key{ID: "key_missing", MonthlyTokenBudget: 100}
+	now := fixedNow()
+	ctx := context.Background()
+	first, err := lim.Allow(ctx, key, 40, now)
+	if err != nil || !first.Allowed || !first.Reservation.Held() || first.MonthlyRemaining != 60 {
+		t.Fatalf("allow = %+v %v", first, err)
+	}
+	err = lim.Reconcile(ctx, first.Reservation.ID, now, Usage{Requests: 1, TotalTokens: 40})
+	if err == nil {
+		t.Fatal("missing key should fail the foreign key")
+	}
+	if err := lim.Reconcile(ctx, first.Reservation.ID, now, Usage{PromptTokens: -1}); !errors.Is(err, ErrInvalidUsage) {
+		t.Fatalf("usage error = %v", err)
+	}
+	denied, err := lim.Allow(ctx, key, 70, now)
+	if err != nil || denied.Allowed || denied.Reason != LimitBudget || denied.MonthlyRemaining != 60 {
+		t.Fatalf("hold released on error = %+v %v", denied, err)
+	}
+	sibling, err := lim.Allow(ctx, key, 60, now)
+	if err != nil || !sibling.Allowed || sibling.MonthlyRemaining != 0 {
+		t.Fatalf("sibling = %+v %v", sibling, err)
+	}
+}
+
+func TestReservationIdentityDoesNotCrossKeys(t *testing.T) {
+	lim := NewRateLimiter(nil)
+	now := fixedNow()
+	ctx := context.Background()
+	a := Key{ID: "key-a", MonthlyTokenBudget: 100}
+	b := Key{ID: "key-b", MonthlyTokenBudget: 100}
+	holdA, err := lim.Allow(ctx, a, 80, now)
+	if err != nil || !holdA.Allowed {
+		t.Fatalf("a = %+v %v", holdA, err)
+	}
+	holdB, err := lim.Allow(ctx, b, 80, now)
+	if err != nil || !holdB.Allowed || holdB.MonthlyRemaining != 20 {
+		t.Fatalf("b = %+v %v", holdB, err)
+	}
+	if err := lim.Reconcile(ctx, holdA.Reservation.ID, now, Usage{Requests: 1, TotalTokens: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if err := lim.Release(holdA.Reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	denied, err := lim.Allow(ctx, b, 30, now)
+	if err != nil || denied.Allowed || denied.Reason != LimitBudget || denied.MonthlyRemaining != 20 {
+		t.Fatalf("settlement of a changed b: %+v %v", denied, err)
+	}
+}
+
+func TestConcurrentBudgetReservationsDoNotBypass(t *testing.T) {
+	lim := NewRateLimiter(nil)
+	key := Key{ID: "budget-race", MonthlyTokenBudget: 100}
+	now := fixedNow()
+	const n = 32
+	var mu sync.Mutex
+	ids := make([]ReservationID, 0, 10)
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			d, err := lim.Allow(context.Background(), key, 10, now)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !d.Allowed {
+				if d.Reason != LimitBudget || d.Reservation.Held() {
+					errs <- errors.New("denied reservation was held or had the wrong reason")
+				}
+				return
+			}
+			if !d.Reservation.Held() || d.Reservation.Estimate != 10 || d.Reservation.KeyID != key.ID {
+				errs <- errors.New("allowed request missing its reservation")
+				return
+			}
+			mu.Lock()
+			ids = append(ids, d.Reservation.ID)
+			mu.Unlock()
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if len(ids) != 10 {
+		t.Fatalf("allowed %d, want 10", len(ids))
+	}
+	var settle sync.WaitGroup
+	settleErrs := make(chan error, len(ids))
+	for i := len(ids) - 1; i >= 0; i-- {
+		settle.Add(1)
+		id := ids[i]
+		go func() {
+			defer settle.Done()
+			if err := lim.Reconcile(context.Background(), id, now, Usage{Requests: 1, TotalTokens: 10}); err != nil {
+				settleErrs <- err
+			}
+		}()
+	}
+	settle.Wait()
+	close(settleErrs)
+	for err := range settleErrs {
+		t.Error(err)
+	}
+	for _, id := range ids {
+		if err := lim.Reconcile(context.Background(), id, now, Usage{Requests: 1, TotalTokens: 10}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	denied, err := lim.Allow(context.Background(), key, 1, now)
+	if err != nil || denied.Allowed || denied.Reason != LimitBudget {
+		t.Fatalf("after reverse reconcile = %+v %v", denied, err)
+	}
+}
+
+func TestConcurrentReleaseAndReconcile(t *testing.T) {
+	lim := NewRateLimiter(nil)
+	key := Key{ID: "settle-race", MonthlyTokenBudget: 100}
+	now := fixedNow()
+	ctx := context.Background()
+	older, err := lim.Allow(ctx, key, 40, now)
+	if err != nil || !older.Allowed {
+		t.Fatalf("older = %+v %v", older, err)
+	}
+	newer, err := lim.Allow(ctx, key, 40, now)
+	if err != nil || !newer.Allowed {
+		t.Fatalf("newer = %+v %v", newer, err)
+	}
+	start := make(chan struct{})
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		if err := lim.Reconcile(ctx, older.Reservation.ID, now, Usage{Requests: 1, TotalTokens: 10}); err != nil {
+			errs <- err
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		if err := lim.Release(newer.Reservation.ID); err != nil {
+			errs <- err
+		}
+	}()
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	fit, err := lim.Allow(ctx, key, 90, now)
+	if err != nil || !fit.Allowed || fit.MonthlyRemaining != 0 {
+		t.Fatalf("fit = %+v %v", fit, err)
+	}
+	extra, err := lim.Allow(ctx, key, 1, now)
+	if err != nil || extra.Allowed {
+		t.Fatalf("crossed settlement = %+v %v", extra, err)
 	}
 }

@@ -124,18 +124,18 @@ func TestManagerBudgetReconcileAndExpiry(t *testing.T) {
 		t.Fatal("authenticate")
 	}
 	_, first, err := mgr.Authorize(ctx, cred.Secret, 80)
-	if err != nil || !first.Allowed || first.MonthlyRemaining != 20 {
+	if err != nil || !first.Allowed || first.MonthlyRemaining != 20 || !first.Reservation.Held() {
 		t.Fatalf("first = %+v %v", first, err)
 	}
 	_, second, err := mgr.Authorize(ctx, cred.Secret, 30)
-	if err != nil || second.Allowed || second.Reason != LimitBudget || second.MonthlyRemaining != 20 {
+	if err != nil || second.Allowed || second.Reason != LimitBudget || second.MonthlyRemaining != 20 || second.Reservation.Held() {
 		t.Fatalf("second = %+v %v", second, err)
 	}
-	if err := mgr.RecordUsage(ctx, key, Usage{Requests: 1, TotalTokens: 50}); err != nil {
-		t.Fatalf("RecordUsage: %v", err)
+	if err := mgr.Reconcile(ctx, first.Reservation.ID, Usage{Requests: 1, TotalTokens: 50}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
 	}
 	_, third, err := mgr.Authorize(ctx, cred.Secret, 50)
-	if err != nil || !third.Allowed || third.MonthlyRemaining != 0 {
+	if err != nil || !third.Allowed || third.MonthlyRemaining != 0 || !third.Reservation.Held() {
 		t.Fatalf("third = %+v %v", third, err)
 	}
 	usage, err := store.UsageForMonth(ctx, key.ID, clock.Now())
@@ -145,7 +145,9 @@ func TestManagerBudgetReconcileAndExpiry(t *testing.T) {
 	if usage.TotalTokens != 50 || usage.Requests != 1 {
 		t.Fatalf("ledger = %+v", usage)
 	}
-	mgr.Release(key.ID)
+	if err := mgr.Release(third.Reservation.ID); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
 	_, released, err := mgr.Authorize(ctx, cred.Secret, 50)
 	if err != nil || !released.Allowed {
 		t.Fatalf("released = %+v %v", released, err)
@@ -158,5 +160,64 @@ func TestManagerBudgetReconcileAndExpiry(t *testing.T) {
 	_, d, err := mgr.Authorize(ctx, cred.Secret, 1)
 	if !errors.Is(err, ErrInvalidSecret) || d.Allowed {
 		t.Fatalf("expired authorize = %+v %v", d, err)
+	}
+}
+
+func TestManagerReverseCompletionAndCancellation(t *testing.T) {
+	store, _ := openTestStore(t)
+	ctx := context.Background()
+	mgr, err := NewManager(ctx, store)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	cred, err := mgr.CreateKey(ctx, CreateRequest{Name: "ordered", MonthlyTokenBudget: 100})
+	if err != nil {
+		t.Fatalf("CreateKey: %v", err)
+	}
+	_, older, err := mgr.Authorize(ctx, cred.Secret, 60)
+	if err != nil || !older.Allowed || !older.Reservation.Held() || older.MonthlyRemaining != 40 {
+		t.Fatalf("older = %+v %v", older, err)
+	}
+	_, newer, err := mgr.Authorize(ctx, cred.Secret, 30)
+	if err != nil || !newer.Allowed || !newer.Reservation.Held() || newer.MonthlyRemaining != 10 {
+		t.Fatalf("newer = %+v %v", newer, err)
+	}
+	if err := mgr.Reconcile(ctx, newer.Reservation.ID, Usage{Requests: 1, TotalTokens: 5}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if err := mgr.Reconcile(ctx, newer.Reservation.ID, Usage{Requests: 1, TotalTokens: 5}); err != nil {
+		t.Fatalf("repeat Reconcile: %v", err)
+	}
+	usage, err := store.UsageForMonth(ctx, cred.Key.ID, mgr.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.TotalTokens != 5 || usage.Requests != 1 {
+		t.Fatalf("ledger = %+v", usage)
+	}
+	_, bypass, err := mgr.Authorize(ctx, cred.Secret, 36)
+	if err != nil || bypass.Allowed || bypass.Reason != LimitBudget {
+		t.Fatalf("reverse completion bypassed budget: %+v %v", bypass, err)
+	}
+	_, fit, err := mgr.Authorize(ctx, cred.Secret, 35)
+	if err != nil || !fit.Allowed || fit.MonthlyRemaining != 0 {
+		t.Fatalf("fit = %+v %v", fit, err)
+	}
+	if err := mgr.Release(older.Reservation.ID); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if err := mgr.Release(older.Reservation.ID); err != nil {
+		t.Fatalf("repeat Release: %v", err)
+	}
+	_, extra, err := mgr.Authorize(ctx, cred.Secret, 61)
+	if err != nil || extra.Allowed {
+		t.Fatalf("releasing the older id dropped the later hold: %+v %v", extra, err)
+	}
+	if err := mgr.Release(fit.Reservation.ID); err != nil {
+		t.Fatalf("Release fit: %v", err)
+	}
+	_, restored, err := mgr.Authorize(ctx, cred.Secret, 95)
+	if err != nil || !restored.Allowed {
+		t.Fatalf("restored = %+v %v", restored, err)
 	}
 }
